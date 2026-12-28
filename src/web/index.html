@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0a0e13">
+  <title>SPA · 超级个人智能体</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Inline SVG icon sprite (no external assets) -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-brand" viewBox="0 0 32 32">
+      <path d="M16 2.5 19.4 12.6 29.5 16l-10.1 3.4L16 29.5l-3.4-10.1L2.5 16l10.1-3.4L16 2.5Z" fill="currentColor" opacity=".92"/>
+      <circle cx="16" cy="16" r="3.1" fill="#0a0e13"/>
+    </symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 2.5.9-4.4A7.5 7.5 0 1 1 20 11.5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
+    <symbol id="i-brain" viewBox="0 0 24 24"><path d="M12 4.5a3.2 3.2 0 0 0-6 1.5 3 3 0 0 0-1.6 5.3A3.2 3.2 0 0 0 6 17.3 3.2 3.2 0 0 0 12 19.5m0-15a3.2 3.2 0 0 1 6 1.5 3 3 0 0 1 1.6 5.3A3.2 3.2 0 0 1 18 17.3 3.2 3.2 0 0 1 12 19.5m0-15v15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h10m4 0h2M4 17h4m4 0h8M14 4v6M10 14v6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4.5 12 20 4.5 15.8 20l-3.4-6.6L4.5 12Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m12.4 13.4 7.6-8.9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9 7V4.8c0-.5.4-.8.9-.8h4.2c.5 0 .9.3.9.8V7m-9.3 0 .8 12.2c.05.7.6 1.3 1.3 1.3h6.2c.7 0 1.25-.6 1.3-1.3L18.8 7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M15.5 5.5 18.5 8.5 9 18H6v-3l9.5-9.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m15.5 15.5 4.2 4.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-hide" viewBox="0 0 24 24"><path d="M5 12h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="M9 3.5h6l-.7 5.2 3.2 3.3H6.5l3.2-3.3L9 3.5ZM12 12v8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14m-6-6 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.4-5.7M20 4.5V10h-5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v6c0 4.7 3.1 8.2 7.5 9.4 4.4-1.2 7.5-4.7 7.5-9.4V6L12 3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m9 12 2.2 2.2L15.5 10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-tool" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5l-8.8 8.8a2.1 2.1 0 0 1-3-3l8.8-8.8a4 4 0 0 0-2-2Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="m5 5 3 3M4 9l3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.8 6.2L20 11l-6.2 1.8L12 19l-1.8-6.2L4 11l6.2-1.8L12 3Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3.5 7.5A2 2 0 0 1 5.5 5.5h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4L12 4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 10v4.5m0 2.7v.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  </svg>
+
+  <div id="app" class="app">
+    <!-- Floating Electron frameless window bar -->
+    <header id="desktop-bar" class="desktop-bar" aria-label="窗口控制栏">
+      <div class="desktop-bar-title">
+        <svg class="icon brand-mini"><use href="#i-brand"></use></svg>
+        <span>SPA</span>
+        <span id="desktop-status" class="desktop-status">本地智能伴侣</span>
+      </div>
+      <div class="desktop-bar-actions">
+        <button id="btn-desktop-sessions" class="win-btn no-drag" type="button" title="会话列表" aria-label="打开会话列表">
+          <svg class="icon"><use href="#i-menu"></use></svg>
+        </button>
+        <button id="btn-desktop-pin" class="win-btn no-drag" type="button" title="置顶窗口" aria-label="置顶窗口" aria-pressed="false">
+          <svg class="icon"><use href="#i-pin"></use></svg>
+        </button>
+        <button id="btn-desktop-hide" class="win-btn no-drag" type="button" title="隐藏窗口" aria-label="隐藏窗口">
+          <svg class="icon"><use href="#i-hide"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="shell">
+      <!-- Slim navigation rail -->
+      <nav id="rail" class="rail" aria-label="主导航">
+        <div class="rail-top">
+          <button id="btn-brand" class="rail-brand" type="button" title="回到对话" aria-label="回到对话">
+            <svg class="icon brand-icon"><use href="#i-brand"></use></svg>
+          </button>
+          <div class="rail-divider"></div>
+          <button id="btn-new-chat" class="rail-btn accent" type="button" title="新建会话" aria-label="新建会话">
+            <svg class="icon"><use href="#i-plus"></use></svg>
+            <span class="rail-tip">新建会话</span>
+          </button>
+          <button id="btn-nav-chat" class="rail-btn is-active" type="button" data-panel="chat" title="对话" aria-label="对话">
+            <svg class="icon"><use href="#i-chat"></use></svg>
+            <span class="rail-tip">对话</span>
+          </button>
+          <button id="btn-nav-memory" class="rail-btn" type="button" data-panel="memory" title="记忆" aria-label="记忆">
+            <svg class="icon"><use href="#i-brain"></use></svg>
+            <span class="rail-tip">记忆</span>
+          </button>
+          <button id="btn-nav-tools" class="rail-btn" type="button" data-panel="tools" title="工具与设置" aria-label="工具与设置">
+            <svg class="icon"><use href="#i-sliders"></use></svg>
+            <span class="rail-tip">工具与设置</span>
+          </button>
+        </div>
+        <div class="rail-bottom">
+          <span id="rail-status" class="status-dot" title="服务连接中" aria-label="服务状态"></span>
+        </div>
+      </nav>
+
+      <!-- Session list sidebar -->
+      <aside id="sidebar" class="sidebar" aria-label="会话列表">
+        <div class="sidebar-head">
+          <div class="sidebar-heading">
+            <span>会话</span>
+            <span id="session-count" class="count-pill">0</span>
+          </div>
+          <div class="sidebar-head-actions">
+            <button id="btn-side-new" class="icon-btn" type="button" title="新建会话" aria-label="新建会话">
+              <svg class="icon"><use href="#i-plus"></use></svg>
+            </button>
+            <button id="btn-close-drawer" class="icon-btn drawer-only" type="button" title="收起侧栏" aria-label="收起侧栏">
+              <svg class="icon"><use href="#i-close"></use></svg>
+            </button>
+          </div>
+        </div>
+        <div class="sidebar-search">
+          <svg class="icon"><use href="#i-search"></use></svg>
+          <input id="session-search" type="search" placeholder="搜索会话…" autocomplete="off" aria-label="搜索会话">
+        </div>
+        <div id="session-list" class="session-list" role="list"></div>
+        <div class="sidebar-foot">
+          <button id="btn-open-tools" class="provider-chip" type="button" title="查看模型与工具">
+            <span class="provider-dot"></span>
+            <span id="sidebar-provider">正在连接…</span>
+          </button>
+        </div>
+      </aside>
+      <div id="sidebar-scrim" class="sidebar-scrim" aria-hidden="true"></div>
+
+      <!-- Main content -->
+      <main id="main" class="main">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="btn-toggle-sidebar" class="icon-btn drawer-only" type="button" title="打开会话列表" aria-label="打开会话列表">
+              <svg class="icon"><use href="#i-menu"></use></svg>
+            </button>
+            <div class="topbar-titles">
+              <h1 id="header-title" class="header-title">新的对话</h1>
+              <p id="header-subtitle" class="header-subtitle">本地优先 · 记忆常伴</p>
+            </div>
+          </div>
+          <div class="topbar-right">
+            <span id="run-status" class="run-status" hidden><span class="pulse"></span><span id="run-status-text">生成中</span></span>
+          </div>
+        </header>
+
+        <!-- CHAT PANEL -->
+        <section id="panel-chat" class="panel panel-chat is-active" aria-label="对话">
+          <div id="chat-scroll" class="chat-scroll">
+            <div id="messages" class="messages"></div>
+            <div id="welcome" class="welcome">
+              <div class="welcome-emblem">
+                <svg class="icon"><use href="#i-brand"></use></svg>
+                <div class="welcome-halo"></div>
+              </div>
+              <h2 id="welcome-greeting">你好，我是 SPA</h2>
+              <p class="welcome-sub">你的本地个人智能体。记得你说过的事，也随时准备帮你把想法变成行动。</p>
+              <div class="suggestion-grid">
+                <button class="suggestion" type="button" data-prompt="帮我梳理一下今天可以做成的三件事，并按优先级排序。">
+                  <span class="suggestion-icon"><svg class="icon"><use href="#i-spark"></use></svg></span>
+                  <span class="suggestion-body"><strong>规划今天</strong><small>梳理优先级与待办</small></span>
+                  <svg class="icon suggestion-go"><use href="#i-send"></use></svg>
+                </button>
+                <button class="suggestion" type="button" data-prompt="记住我的偏好：回复尽量简洁、用中文，先给结论再给理由。">
+                  <span class="suggestion-icon"><svg class="icon"><use href="#i-brain"></use></svg></span>
+                  <span class="suggestion-body"><strong>记住偏好</strong><small>让 SPA 更懂你</small></span>
+                  <svg class="icon suggestion-go"><use href="#i-send"></use></svg>
+                </button>
+                <button class="suggestion" type="button" data-prompt="列出当前工作区里的文件，简要说明目录结构。">
+                  <span class="suggestion-icon"><svg class="icon"><use href="#i-folder"></use></svg></span>
+                  <span class="suggestion-body"><strong>看看工作区</strong><small>浏览本地文件</small></span>
+                  <svg class="icon suggestion-go"><use href="#i-send"></use></svg>
+                </button>
+                <button class="suggestion" type="button" data-prompt="你能帮我做什么？请介绍你的记忆、工具和审批机制。">
+                  <span class="suggestion-icon"><svg class="icon"><use href="#i-tool"></use></svg></span>
+                  <span class="suggestion-body"><strong>认识一下</strong><small>能力与边界</small></span>
+                  <svg class="icon suggestion-go"><use href="#i-send"></use></svg>
+                </button>
+              </div>
+              <p class="welcome-note">点击建议填入输入框，点右侧箭头可直接发送 · 所有数据仅保存在本机</p>
+            </div>
+          </div>
+          <button id="btn-scroll-bottom" class="scroll-bottom" type="button" title="回到底部" aria-label="回到底部" hidden>
+            <svg class="icon"><use href="#i-down"></use></svg>
+          </button>
+          <div class="composer-wrap">
+            <div class="composer">
+              <textarea id="composer-input" rows="1" placeholder="和 SPA 说点什么…（Enter 发送，Shift+Enter 换行）" aria-label="消息输入"></textarea>
+              <div class="composer-bar">
+                <span id="composer-hint" class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
+                <div class="composer-actions">
+                  <button id="btn-stop" class="stop-btn" type="button" hidden title="停止生成" aria-label="停止生成">
+                    <svg class="icon"><use href="#i-stop"></use></svg><span>停止</span>
+                  </button>
+                  <button id="btn-send" class="send-btn" type="button" disabled title="发送消息" aria-label="发送消息">
+                    <svg class="icon"><use href="#i-send"></use></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- MEMORY PANEL -->
+        <section id="panel-memory" class="panel panel-scroll" aria-label="记忆" hidden>
+          <div class="panel-inner">
+            <div class="section-head">
+              <div>
+                <h2>长期记忆</h2>
+                <p>跨会话记住的事实、偏好与经验，由本地向量与全文检索共同驱动。</p>
+              </div>
+              <button id="btn-memory-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新</button>
+            </div>
+            <div id="memory-stats" class="stat-grid"></div>
+
+            <div class="card memory-add-card">
+              <div class="card-head"><svg class="icon"><use href="#i-plus"></use></svg><h3>写一条记忆</h3></div>
+              <form id="memory-add-form">
+                <textarea id="memory-content" rows="2" placeholder="例如：我习惯每周五下午整理本周复盘…" required aria-label="记忆内容"></textarea>
+                <div class="form-row">
+                  <label class="field">
+                    <span>类型</span>
+                    <select id="memory-kind" aria-label="记忆类型">
+                      <option value="fact">事实 fact</option>
+                      <option value="preference">偏好 preference</option>
+                      <option value="profile">档案 profile</option>
+                      <option value="event">事件 event</option>
+                      <option value="procedure">流程 procedure</option>
+                      <option value="insight">洞察 insight</option>
+                      <option value="document">文档 document</option>
+                    </select>
+                  </label>
+                  <label class="field importance-field">
+                    <span>重要度 <em id="memory-importance-value">0.50</em></span>
+                    <input id="memory-importance" type="range" min="0" max="1" step="0.05" value="0.5">
+                  </label>
+                  <button id="btn-memory-add" class="primary-btn" type="submit">保存记忆</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="section-head compact">
+              <h3>记忆条目 <span id="memory-count" class="count-pill">0</span></h3>
+              <div class="search-box">
+                <svg class="icon"><use href="#i-search"></use></svg>
+                <input id="memory-search" type="search" placeholder="搜索记忆内容…" autocomplete="off" aria-label="搜索记忆">
+              </div>
+            </div>
+            <div id="memory-list" class="memory-list"></div>
+
+            <div class="section-head compact">
+              <div>
+                <h3>用户档案</h3>
+                <p>核心身份与长期设定，每轮对话都会优先参考。</p>
+              </div>
+            </div>
+            <form id="profile-form" class="card profile-form">
+              <div class="form-row">
+                <label class="field"><span>键</span><input id="profile-key" type="text" placeholder="例如：沟通风格" required></label>
+                <label class="field"><span>值</span><input id="profile-value" type="text" placeholder="例如：先结论，后细节，少用客套话" required></label>
+                <button id="btn-profile-save" class="primary-btn" type="submit">保存</button>
+              </div>
+            </form>
+            <div id="profile-list" class="profile-list"></div>
+          </div>
+        </section>
+
+        <!-- TOOLS & SETTINGS PANEL -->
+        <section id="panel-tools" class="panel panel-scroll" aria-label="工具与设置" hidden>
+          <div class="panel-inner">
+            <div class="section-head">
+              <div>
+                <h2>工具与设置</h2>
+                <p>当前运行状态、可用工具及模型接入指引。</p>
+              </div>
+              <button id="btn-tools-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新</button>
+            </div>
+            <div id="overview-cards" class="stat-grid"></div>
+
+            <div class="section-head compact"><h3>可用工具 <span id="tools-count" class="count-pill">0</span></h3></div>
+            <div id="tools-list" class="tools-list"></div>
+
+            <div class="section-head compact"><h3>热键与配置引导</h3></div>
+            <div class="card guide-card">
+              <p class="guide-hotkey">桌面呼出热键：<kbd id="hotkey-value">Ctrl + Shift + Space</kbd><span class="guide-note">（可在 <code>~/.spa/config.json</code> 的 <code>ui.hotkey</code> 中修改）</span></p>
+              <div class="guide-grid">
+                <article class="guide-item">
+                  <h4><span class="guide-tag teal">本地</span> Ollama</h4>
+                  <p>安装 Ollama 后拉取模型，例如 <code>ollama pull qwen3:8b</code>，默认即可连接 <code>http://127.0.0.1:11434/v1</code>，无需密钥。</p>
+                  <pre>{"provider":"ollama","providers":{"ollama":{"type":"openai-compatible","baseUrl":"http://127.0.0.1:11434/v1","model":"qwen3:8b"}}}</pre>
+                </article>
+                <article class="guide-item">
+                  <h4><span class="guide-tag amber">兼容</span> OpenAI-compatible</h4>
+                  <p>适用于 OpenAI、DeepSeek、OpenRouter、LM Studio 等任意兼容接口。密钥推荐写成 <code>env:变量名</code>，避免明文落盘。</p>
+                  <pre>{"provider":"openai","providers":{"openai":{"type":"openai-compatible","baseUrl":"https://api.openai.com/v1","model":"gpt-4.1-mini","apiKey":"env:OPENAI_API_KEY"}}}</pre>
+                </article>
+                <article class="guide-item">
+                  <h4><span class="guide-tag purple">云端</span> Anthropic</h4>
+                  <p>填写 Claude 模型与 <code>env:ANTHROPIC_API_KEY</code>，支持思考过程与工具调用。修改配置后重启 SPA 生效。</p>
+                  <pre>{"provider":"anthropic","providers":{"anthropic":{"type":"anthropic","baseUrl":"https://api.anthropic.com","model":"claude-sonnet-4-5","apiKey":"env:ANTHROPIC_API_KEY"}}}</pre>
+                </article>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Custom modal for rename / confirm -->
+  <div id="dialog-backdrop" class="dialog-backdrop" hidden>
+    <div id="dialog-box" class="dialog-box" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+      <h3 id="dialog-title">提示</h3>
+      <p id="dialog-desc" class="dialog-desc"></p>
+      <input id="dialog-input" class="dialog-input" type="text" hidden>
+      <div class="dialog-actions">
+        <button id="dialog-cancel" class="ghost-btn" type="button">取消</button>
+        <button id="dialog-confirm" class="primary-btn" type="button">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite"></div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

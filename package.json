@@ -1,0 +1,39 @@
+{
+  "name": "super-personal-agent",
+  "version": "0.1.0",
+  "description": "SPA — a local-first, memory-native, tool-using personal agent with a system-level chat box.",
+  "license": "MIT",
+  "author": "CounterFoor",
+  "keywords": [
+    "ai-agent",
+    "personal-agent",
+    "long-term-memory",
+    "mcp",
+    "ollama",
+    "electron"
+  ],
+  "type": "module",
+  "private": true,
+  "bin": {
+    "spa": "src/cli.js"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "start": "node src/cli.js",
+    "init": "node src/cli.js init",
+    "ask": "node src/cli.js ask",
+    "serve": "node src/cli.js serve",
+    "desktop": "electron desktop/main.cjs",
+    "doctor": "node src/cli.js doctor",
+    "test": "node --test --test-concurrency=4",
+    "test:ui": "node scripts/ui-smoke.cjs",
+    "demo": "node scripts/demo.mjs --ask \"请用工具告诉我现在时间\"",
+    "demo:serve": "node scripts/demo.mjs",
+    "verify": "node scripts/verify.mjs"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2"
+  }
+}

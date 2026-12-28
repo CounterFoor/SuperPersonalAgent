@@ -1,0 +1,43 @@
+# SPA Desktop
+
+Electron 桌面外壳，把本地 SPA 服务包装成系统级悬浮对话窗口（全局快捷键 + 托盘 + 置顶 + 失焦隐藏）。主进程在 Electron 内直接 `import` 并启动 `src/server/index.js`（随机空闲端口、只监听 `127.0.0.1`），随后加载同一服务托管的 Web UI（`/?desktop=1`），没有额外的后端子进程。
+
+## 启动
+
+```bash
+npm install
+npm run desktop
+```
+
+需要 Node.js >= 22.13。首次安装会下载 Electron 二进制（devDependency）；若网络不可达，可设置 `ELECTRON_MIRROR` 后重试。若 Electron 无法安装，可使用等价的 Web 模式 `npm run serve`（见根 [README](../README.md)）。
+
+- `SPA_HOME`：指定 SPA 数据目录（默认 `~/.spa`）。
+- `SPA_SMOKE`：自动化冒烟模式。页面加载完成后输出 `SPA_DESKTOP_READY <url>`，约 1.2 秒后优雅退出（exit code 0），跳过单实例锁与全局快捷键注册。
+
+安全上下文：`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`；预加载脚本只通过 `contextBridge` 暴露少量窗口控制（隐藏、退出、切换置顶），不暴露 Node API。页面只从本机回环地址加载，无远程内容、无 CDN。
+
+## 交互
+
+- 默认全局快捷键：`CommandOrControl+Shift+Space`（可在 `config.json` 的 `ui.hotkey` 修改），切换显示/隐藏。
+- 托盘菜单：显示/隐藏、新会话/呼出（快捷键提示）、退出；单击托盘图标切换窗口。
+- 失焦自动隐藏（`ui.hideOnBlur`），点击窗口标题栏的图钉可置顶并取消失焦隐藏（`window.spaDesktop.togglePin()`）。
+- 关闭窗口只隐藏，不退出程序；通过托盘「退出 SPA」或 `window.spaDesktop.quit()` 退出。
+
+## macOS 权限与快捷键兜底
+
+macOS 首次注册全局快捷键可能需要辅助功能/输入监控权限；若快捷键注册失败，程序只打印警告并继续运行，可通过托盘图标（显示/隐藏、退出）完成全部操作。若系统托盘不可用，仍可从浏览器打开启动时日志中的本地 URL 使用。
+
+Linux 使用同一路径逻辑，但真机 GUI（托盘实现差异、Wayland 全局热键限制）未做实测。不同桌面环境中 `CommandOrControl+Shift+Space` 可能已被输入法或其他应用占用，可在 `~/.spa/config.json` 的 `ui.hotkey` 中更换；冲突时窗口仍可由托盘或 Web 服务访问。
+
+## 已验证范围
+
+- Windows 11 + Node 24：`SPA_SMOKE` 模式已验证（服务在 Electron 主进程内启动、真实页面加载、输出就绪标记并正常退出）。
+- 真实渲染进程端到端流程（发送消息 → 工具审批卡片 → 批准 → `fs_write` 执行 → 最终回答，零 console/page 错误）由根目录 `npm run test:ui` 覆盖，截图见 [docs/UI_SMOKE.md](../docs/UI_SMOKE.md)。
+- 全局热键、托盘交互与失焦隐藏在代码中实现并在本机 Electron 中初始化，但未做按键级自动化验证；macOS / Linux 未实机验证。详见根 [README](../README.md) 的平台状态。
+
+## 手动验证建议
+
+1. 启动 `npm run desktop`，用 `CommandOrControl+Shift+Space` 呼出/隐藏悬浮窗。
+2. 发送「请用工具告诉我现在时间」验证只读工具；发送「请把 hello 写入 note.txt」验证审批卡片。
+3. 在审批卡片点「拒绝」，确认没有写文件；再发一次并点「批准」，确认文件出现在工作区（可在 Web UI 设置页查看工作区路径，再到文件管理器确认）。
+4. 按 ESC 或点击窗口外部验证隐藏行为；从托盘退出并确认进程结束。

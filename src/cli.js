@@ -1,0 +1,1212 @@
+#!/usr/bin/env node
+/**
+ * SPA command line interface.
+ *   spa init | doctor | chat | ask | serve | desktop | memory | profile | sessions | tools | ingest
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+import {
+  VERSION,
+  ensureHome,
+  getProviderConfig,
+  listProviders,
+  loadConfig,
+  resolveHome,
+  resolveSecret,
+  isLocalUrl,
+  deepMerge,
+} from './config.js';
+import { MemoryStore } from './memory/index.js';
+import { createEmbedder } from './memory/embeddings.js';
+import { createProvider } from './providers/index.js';
+import { ToolRegistry, createBuiltinTools } from './tools/index.js';
+import { McpManager } from './mcp/client.js';
+import { Agent } from './core/agent.js';
+import { startServer } from './server/index.js';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+
+// ---------------------------------------------------------------------------
+// Output helpers
+// ---------------------------------------------------------------------------
+const COLOR = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+const paint = (code, text) => (COLOR ? `\x1b[${code}m${text}\x1b[0m` : String(text));
+const bold = (s) => paint('1', s);
+const dim = (s) => paint('2', s);
+const cyan = (s) => paint('36', s);
+const green = (s) => paint('32', s);
+const yellow = (s) => paint('33', s);
+const red = (s) => paint('31', s);
+const out = (s = '') => process.stdout.write(`${s}\n`);
+const errOut = (s = '') => process.stderr.write(`${s}\n`);
+
+function truncate(text, max = 160) {
+  const s = String(text ?? '').replace(/\s+/g, ' ').trim();
+  return s.length > max ? `${s.slice(0, max)}…` : s;
+}
+
+function oneLineTitle(message) {
+  const clean = String(message ?? '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '新会话';
+  return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean;
+}
+
+function flagBool(v) {
+  return v === true || v === 'true' || v === '1' || v === 'yes';
+}
+
+// Switches that never take a value. Without this whitelist `spa ask --json "你好"`
+// would consume "你好" as the value of --json and leave no question behind.
+const BOOLEAN_FLAGS = new Set(['help', 'json', 'no-extract', 'open', 'smoke', 'version', 'y', 'yes']);
+
+function parseArgs(args) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') {
+      positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (a.startsWith('--') && a.length > 2) {
+      let key = a.slice(2);
+      let val = true;
+      const eq = key.indexOf('=');
+      if (eq !== -1) {
+        val = key.slice(eq + 1);
+        key = key.slice(0, eq);
+      } else if (!BOOLEAN_FLAGS.has(key) && i + 1 < args.length && !args[i + 1].startsWith('--')) {
+        val = args[++i];
+      }
+      if (key in flags) {
+        flags[key] = Array.isArray(flags[key]) ? [...flags[key], val] : [flags[key], val];
+      } else {
+        flags[key] = val;
+      }
+    } else if (a === '-h') flags.help = true;
+    else if (a === '-y') flags.yes = true;
+    else if (a === '-v') flags.version = true;
+    else if (a === '-p' && i + 1 < args.length) flags.provider = args[++i];
+    else positional.push(a);
+  }
+  return { positional, flags };
+}
+
+function readStdin() {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    process.stdin.on('data', (c) => chunks.push(c));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', reject);
+  });
+}
+
+/** Simple promise queue over readline, so main prompts and approval prompts never collide. */
+class LineReader {
+  constructor(rl, output = process.stdout) {
+    this.rl = rl;
+    this.output = output;
+    this.queue = [];
+    this.waiters = [];
+    this.closed = false;
+    rl.on('line', (line) => {
+      if (this.waiters.length) this.waiters.shift()(line);
+      else this.queue.push(line);
+    });
+    rl.on('close', () => {
+      this.closed = true;
+      while (this.waiters.length) this.waiters.shift()(null);
+    });
+  }
+
+  next(prompt) {
+    if (prompt) this.output.write(prompt);
+    if (this.queue.length) return Promise.resolve(this.queue.shift());
+    if (this.closed) return Promise.resolve(null);
+    return new Promise((resolve) => this.waiters.push(resolve));
+  }
+
+  close() {
+    try { this.rl.close(); } catch { /* ignore */ }
+  }
+}
+
+const APPROVAL_ARGS_MAX_CHARS = 8000;
+
+function truncateApprovalArgs(text, cap) {
+  const hidden = text.length - cap;
+  return `${text.slice(0, cap)}\n…[参数已截断：总长度 ${text.length} 字符，仅显示前 ${cap} 字符，未显示 ${hidden} 字符；输入 y/yes 表示同时批准未显示的内容，请务必核对完整参数]`;
+}
+
+/**
+ * Format tool arguments for an approval prompt.
+ * Shows the complete pretty JSON (or compact JSON if pretty exceeds the cap) up to
+ * a generous cap; truncation is always explicit and never implies approval.
+ */
+export function formatApprovalArgs(args, { maxChars = APPROVAL_ARGS_MAX_CHARS } = {}) {
+  const cap = Number.isFinite(Number(maxChars)) && Number(maxChars) > 0
+    ? Math.floor(Number(maxChars))
+    : APPROVAL_ARGS_MAX_CHARS;
+  let pretty;
+  let compact;
+  try {
+    pretty = JSON.stringify(args ?? {}, null, 2);
+    compact = JSON.stringify(args ?? {});
+  } catch {
+    return truncateApprovalArgs(String(args ?? ''), cap);
+  }
+  if (pretty === undefined) pretty = String(args ?? '');
+  if (compact === undefined) compact = pretty;
+  if (pretty.length <= cap) return pretty;
+  if (compact.length <= cap) return compact;
+  return truncateApprovalArgs(compact, cap);
+}
+
+export function approvalSummary({ tool, args, risk }) {
+  return `[审批] 工具 ${tool} · 风险 ${risk}\n  参数：${formatApprovalArgs(args)}\n允许执行？[y/N] `;
+}
+
+function isApproved(answer) {
+  return /^(y|yes|是|允许|ok)$/i.test(String(answer ?? '').trim());
+}
+
+// ---------------------------------------------------------------------------
+// Runtime assembly (shared by ask / chat / memory / doctor ...)
+// ---------------------------------------------------------------------------
+async function openRuntime({ home, connectMcp = false, configOverride = null } = {}) {
+  const root = path.resolve(home || resolveHome());
+  ensureHome(root);
+  let config = loadConfig({ home: root, env: process.env });
+  if (configOverride) config = deepMerge(config, configOverride);
+  const embedder = createEmbedder(config.embedding || {}, { env: process.env });
+  const memory = new MemoryStore({ dbPath: config.dbPath, embedder, config });
+  await memory.init();
+  try {
+    const registry = new ToolRegistry({ config, workspace: config.agent.workspace, memory });
+    registry.registerMany(createBuiltinTools({ workspace: config.agent.workspace, memory, config }));
+    let mcpManager = null;
+    if (connectMcp && config.mcp?.servers && Object.keys(config.mcp.servers).length > 0) {
+      mcpManager = new McpManager({
+        servers: config.mcp.servers,
+        timeoutMs: Number(config.mcp.timeoutMs) > 0 ? Number(config.mcp.timeoutMs) : (Number(config.tools?.timeoutMs) || 30000),
+        logger: null,
+      });
+      await mcpManager.connectAll();
+      mcpManager.attach(registry);
+    }
+    const cache = new Map();
+    const getProvider = (name) => {
+      const key = name || config.provider;
+      if (!cache.has(key)) {
+        const pcfg = getProviderConfig(config, key, process.env);
+        cache.set(key, createProvider(key, pcfg, {
+          env: process.env,
+          timeoutMs: Number(config.context?.requestTimeoutMs) || 180000,
+        }));
+      }
+      return cache.get(key);
+    };
+    const close = async () => {
+      try { await mcpManager?.closeAll(); } catch { /* ignore */ }
+      try { memory.close(); } catch { /* ignore */ }
+    };
+    return { config, memory, registry, mcpManager, getProvider, close, home: root };
+  } catch (err) {
+    try { memory.close(); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function formatMemoryLine(m, { showScore = false } = {}) {
+  const score = showScore && typeof m.score === 'number' ? ` score=${m.score.toFixed(2)}` : '';
+  const imp = typeof m.importance === 'number' ? m.importance.toFixed(2) : '?';
+  return `${cyan(m.id)} ${dim(`[${m.kind}]`)} imp=${imp}${score}  ${truncate(m.content, 140)}`;
+}
+
+function printMemoryList(memories, { showScore = false } = {}) {
+  if (!memories || memories.length === 0) {
+    out(dim('（没有记忆）'));
+    return;
+  }
+  for (const m of memories) out(`- ${formatMemoryLine(m, { showScore })}`);
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+function printHelp() {
+  out('');
+  out(bold(`SPA · Super Personal Agent  v${VERSION}`));
+  out(dim('本地优先、有长期记忆、能真正动手做事的超级个人智能体'));
+  out('');
+  out(bold('用法：') + ' spa <命令> [选项]');
+  out('');
+  out(bold('核心命令'));
+  out('  spa init                     初始化配置与数据目录（~/.spa）');
+  out('  spa doctor                   环境自检：Node / SQLite / 配置 / 模型连接');
+  out('  spa chat [--session <id>]    交互式对话；/help 查看会话内命令');
+  out('  spa ask "<问题>" [--json]    单次提问（支持管道输入、--session、--provider、--yes）');
+  out('  spa serve [--port N] [--open] 启动本地 API + Web 界面（默认 http://127.0.0.1:8765）');
+  out('  spa desktop                  打开系统级悬浮会话框（Electron，全局快捷键）');
+  out('');
+  out(bold('记忆管理'));
+  out('  spa memory list [--kind fact] [--limit 20]');
+  out('  spa memory search "<查询>" [--limit 10]');
+  out('  spa memory add "<内容>" [--kind fact] [--importance 0.7]');
+  out('  spa memory forget <id>');
+  out('  spa memory stats');
+  out('  spa memory export [--out <文件>]');
+  out('  spa profile list | set <key> "<value>" [--importance 0.8] | delete <key>');
+  out('');
+  out(bold('工具与会话'));
+  out('  spa tools                    列出内置工具与 MCP 工具');
+  out('  spa ingest <路径...>         把文本文件/目录索引进长期记忆（document 分块）');
+  out('  spa sessions list | show <id> | rename <id> "<标题>" | delete <id> | export <id> [--out <文件>]');
+  out('');
+  out(bold('模型配置'));
+  out('  配置文件：' + dim('~/.spa/config.json') + '（可用 SPA_HOME 指定其它数据目录）');
+  out('  · 本地 Ollama：ollama pull qwen3:8b && ollama serve（默认 provider）');
+  out('  · OpenAI 兼容：设置 OPENAI_API_KEY，或配置 providers 里的 baseUrl/model/apiKey');
+  out('  · Anthropic：设置 ANTHROPIC_API_KEY，spa ask --provider anthropic "..."');
+  out('  环境变量：SPA_HOME / SPA_PROVIDER / SPA_WORKSPACE');
+  out('');
+}
+
+// ---------------------------------------------------------------------------
+// init / doctor
+// ---------------------------------------------------------------------------
+async function cmdInit() {
+  const home = resolveHome();
+  const file = ensureHome(home);
+  const config = loadConfig({ home, env: process.env });
+  out(bold('SPA 已初始化'));
+  out(`  配置文件：${file}`);
+  out(`  数据目录：${config.dataDir}`);
+  out(`  工作目录：${config.agent.workspace}`);
+  out('');
+  out(bold('下一步：'));
+  out('  1. 本地模型（隐私优先）：安装 Ollama → ' + cyan('ollama pull qwen3:8b') + ' → ' + cyan('ollama serve'));
+  out('  2. 远程模型：设置 OPENAI_API_KEY 或 ANTHROPIC_API_KEY（或编辑配置文件里的 apiKey）');
+  out('  3. 体检：' + cyan('spa doctor'));
+  out('  4. 开始：' + cyan('spa chat') + ' 或 ' + cyan('spa ask "你好"') + ' 或 ' + cyan('spa desktop'));
+}
+
+async function probeProvider(config, providerName) {
+  let pcfg;
+  try {
+    pcfg = getProviderConfig(config, providerName, process.env);
+  } catch (e) {
+    return { ok: false, message: e.message };
+  }
+  const type = pcfg.type || 'openai-compatible';
+  const base = String(pcfg.baseUrl || '').replace(/\/+$/, '');
+  const isLocal = isLocalUrl(base);
+  if (type === 'anthropic' && !pcfg.apiKey) {
+    return { ok: false, message: '未配置 API Key（设置 ANTHROPIC_API_KEY 或 config.providers.anthropic.apiKey）' };
+  }
+  if (type !== 'anthropic' && !pcfg.apiKey && !isLocal) {
+    return { ok: false, message: '未配置 API Key（设置环境变量或 config.providers 中对应 apiKey）' };
+  }
+  let url;
+  const headers = {};
+  if (type === 'anthropic') {
+    url = base.endsWith('/v1') ? `${base}/models` : `${base}/v1/models`;
+    headers['x-api-key'] = pcfg.apiKey;
+    headers['anthropic-version'] = '2023-06-01';
+  } else {
+    url = `${base}/models`;
+    if (pcfg.apiKey) headers.Authorization = `Bearer ${pcfg.apiKey}`;
+  }
+  try {
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(4000) });
+    if (!res.ok) {
+      let hint = '';
+      if (res.status === 401 || res.status === 403) hint = '（API Key 无效或无权限）';
+      else if (isLocal) hint = `（本地服务返回错误，请确认模型已启动并 pull 了 ${pcfg.model}）`;
+      return { ok: false, message: `HTTP ${res.status}${hint} @ ${url}` };
+    }
+    const data = await res.json().catch(() => null);
+    const count = Array.isArray(data?.data) ? data.data.length : (Array.isArray(data?.models) ? data.models.length : null);
+    return {
+      ok: true,
+      message: `可连接 ${url}${count !== null ? `（服务报告 ${count} 个模型）` : ''}`,
+      models: count,
+    };
+  } catch (e) {
+    const reason = e?.name === 'TimeoutError' ? '连接超时' : (e?.cause?.code || e?.message || String(e));
+    const hint = isLocal ? `。本地服务未启动？运行 "ollama serve" 并确认 baseUrl=${base}` : '';
+    return { ok: false, message: `无法连接（${reason}）${hint}` };
+  }
+}
+
+async function cmdDoctor(flags) {
+  const results = [];
+  const record = (name, status, detail) => {
+    results.push({ name, status, detail });
+    const tag = status === 'ok' ? green('[ OK ]') : status === 'warn' ? yellow('[WARN]') : red('[FAIL]');
+    out(`${tag} ${name}${detail ? dim(' — ' + detail) : ''}`);
+  };
+
+  out(bold(`SPA 环境自检 · v${VERSION}`));
+  out('');
+
+  const [major, minor] = process.versions.node.split('.').map((n) => parseInt(n, 10));
+  if (major > 22 || (major === 22 && minor >= 13)) {
+    record('Node.js', 'ok', `v${process.versions.node}（${process.execPath}）`);
+  } else {
+    record('Node.js', 'fail', `v${process.versions.node} 过低，需要 >= 22.13（推荐 24 LTS）`);
+  }
+
+  const home = resolveHome();
+  let config;
+  try {
+    ensureHome(home);
+    config = loadConfig({ home, env: process.env });
+    record('配置', 'ok', `${path.join(home, 'config.json')}`);
+  } catch (e) {
+    record('配置', 'fail', e.message);
+    out('');
+    out(bold('自检中止：请先修复配置。'));
+    process.exitCode = 1;
+    return;
+  }
+
+  try {
+    fs.accessSync(config.agent.workspace, fs.constants.W_OK);
+    record('工作目录', 'ok', config.agent.workspace);
+  } catch (e) {
+    record('工作目录', 'warn', `不可写或不存在：${config.agent.workspace}（${e.message}）`);
+  }
+
+  let runtime = null;
+  try {
+    runtime = await openRuntime({ home, connectMcp: false });
+    const stats = runtime.memory.memoryStats();
+    await runtime.memory.searchMemories('自检');
+    record('SQLite / 记忆库', 'ok', `${stats.total} 条记忆 · ${stats.profileEntries} 条档案 · ${config.dbPath}`);
+  } catch (e) {
+    record('SQLite / 记忆库', 'fail', e.message);
+  }
+
+  const providers = listProviders(config, process.env);
+  const active = config.provider;
+  out('');
+  out(bold('模型提供方：'));
+  for (const p of providers) {
+    const mark = p.active ? cyan('●') : dim('○');
+    const ready = p.ready ? green('就绪') : yellow('未就绪');
+    out(`  ${mark} ${p.name}  ${p.model || '?'}  ${p.baseUrl || ''}  [${ready}]${p.active ? dim(' ← 当前') : ''}`);
+  }
+  out('');
+
+  if (!providers.some((p) => p.name === active)) {
+    record(`模型提供方 ${active}`, 'fail', '未在 providers 中定义，请检查 config.provider');
+  } else {
+    const probe = await probeProvider(config, active);
+    record(`模型连接（${active}）`, probe.ok ? 'ok' : 'warn', probe.message);
+  }
+
+  const mcpCount = Object.keys(config.mcp?.servers || {}).length;
+  record('MCP 服务器', 'ok', mcpCount > 0 ? `已配置 ${mcpCount} 个（启动对话/服务时连接）` : '未配置（可在 config.json → mcp.servers 中添加）');
+
+  if (runtime) await runtime.close();
+
+  out('');
+  floorSummary(results);
+
+  if (flagBool(flags.json)) {
+    out(JSON.stringify({ node: process.versions.node, home, workspace: config.agent.workspace, checks: results }, null, 2));
+  }
+}
+
+function floorSummary(results) {
+  const failed = results.filter((r) => r.status === 'fail').length;
+  const warned = results.filter((r) => r.status === 'warn').length;
+  if (failed > 0) {
+    out(red(`自检完成：${failed} 项失败，${warned} 项需要关注。`));
+    process.exitCode = 1;
+  } else if (warned > 0) {
+    out(yellow(`自检完成：基础环境可用，${warned} 项需要关注（见上）。`));
+  } else {
+    out(green('自检完成：一切就绪。'));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ask / chat
+// ---------------------------------------------------------------------------
+function makeToolEventPrinter({ jsonMode = false, onText = null } = {}) {
+  let lastNewline = true;
+  const ensureNewline = () => {
+    if (!lastNewline) {
+      process.stdout.write('\n');
+      lastNewline = true;
+    }
+  };
+  const onEvent = (ev) => {
+    if (jsonMode) return;
+    switch (ev.type) {
+      case 'text_delta':
+        if (onText) onText(ev.delta);
+        else {
+          process.stdout.write(ev.delta);
+          lastNewline = ev.delta.endsWith('\n');
+        }
+        break;
+      case 'reasoning_delta':
+        break;
+      case 'tool_call':
+        ensureNewline();
+        errOut(dim(`  ⚙ 调用工具 ${ev.name} ${truncate(ev.arguments, 180)}`));
+        break;
+      case 'tool_result':
+        ensureNewline();
+        if (ev.ok) errOut(dim(`  ✓ ${ev.name} 完成${ev.durationMs ? `（${ev.durationMs}ms）` : ''}`));
+        else errOut(red(`  ✗ ${ev.name} 失败：${truncate(ev.error, 240)}`));
+        break;
+      case 'memory_saved':
+        ensureNewline();
+        for (const m of ev.memories || []) errOut(cyan(`  ✦ 已记住：${truncate(m.content, 140)}`));
+        for (const p of ev.profile || []) errOut(cyan(`  ✦ 档案更新：${p.key} = ${truncate(p.value, 100)}`));
+        break;
+      case 'compaction':
+        ensureNewline();
+        errOut(dim('  … 较早的对话已压缩为摘要'));
+        break;
+      default:
+        break;
+    }
+  };
+  return { onEvent, ensureNewline, isLastNewline: () => lastNewline };
+}
+
+async function runOneShot(text, flags) {
+  const jsonMode = flagBool(flags.json);
+  const autoApprove = flagBool(flags.yes) || flagBool(flags.y);
+  const interactive = !autoApprove && Boolean(process.stdin.isTTY) && Boolean(process.stderr.isTTY);
+  const runtime = await openRuntime({ home: flags.home });
+  let reader = null;
+  let rl = null;
+  if (interactive) {
+    rl = readline.createInterface({ input: process.stdin, output: process.stderr, terminal: true });
+    reader = new LineReader(rl, process.stderr);
+  }
+  const controller = new AbortController();
+  const onSigint = () => controller.abort();
+  process.once('SIGINT', onSigint);
+  let exitCode = 0;
+  try {
+    const providerName = typeof flags.provider === 'string' && flags.provider ? flags.provider : runtime.config.provider;
+    const provider = runtime.getProvider(providerName);
+    let session;
+    if (flags.session) {
+      session = runtime.memory.getSession(String(flags.session));
+      if (!session) throw new Error(`会话不存在：${flags.session}`);
+    } else {
+      session = runtime.memory.createSession({ title: oneLineTitle(text), model: provider.model || '' });
+    }
+    const agent = new Agent({
+      memory: runtime.memory,
+      provider,
+      registry: runtime.registry,
+      config: runtime.config,
+      workspace: runtime.config.agent.workspace,
+      onApproval: async ({ tool, args, risk }) => {
+        if (autoApprove) return true;
+        if (!interactive || !reader) return false;
+        const ans = await reader.next(approvalSummary({ tool, args, risk }));
+        return isApproved(ans);
+      },
+      logger: { debug() {} },
+    });
+    const printer = makeToolEventPrinter({ jsonMode });
+    const result = await agent.run({
+      sessionId: session.id,
+      input: text,
+      signal: controller.signal,
+      onEvent: printer.onEvent,
+      noExtract: flagBool(flags['no-extract']),
+    });
+    if (jsonMode) {
+      out(JSON.stringify({
+        sessionId: result.sessionId,
+        answer: result.answer,
+        usage: result.usage,
+        steps: result.steps,
+        provider: result.provider,
+      }, null, 2));
+    } else {
+      printer.ensureNewline();
+      if (!result.answer || !result.answer.trim()) out(dim('（模型没有返回文本）'));
+    }
+  } catch (e) {
+    if (controller.signal.aborted || e?.name === 'AbortError' || e?.code === 'ABORTED') {
+      errOut(yellow('已取消。'));
+      exitCode = 130;
+    } else {
+      errOut(red(`错误：${e?.message || e}`));
+      exitCode = 1;
+    }
+  } finally {
+    process.removeListener('SIGINT', onSigint);
+    if (rl) {
+      try { rl.close(); } catch { /* ignore */ }
+    }
+    await runtime.close();
+  }
+  return exitCode;
+}
+
+async function cmdAsk(positional, flags) {
+  let text = positional.join(' ').trim();
+  if (!text && !process.stdin.isTTY) {
+    text = (await readStdin()).trim();
+  }
+  if (!text) {
+    errOut('错误：请提供问题内容。用法：spa ask "你的问题"（或通过管道输入）');
+    process.exitCode = 1;
+    return;
+  }
+  process.exitCode = await runOneShot(text, flags);
+}
+
+function chatHelp() {
+  out('');
+  out(bold('会话内命令'));
+  out('  /help                 显示本帮助');
+  out('  /new                  开始一个新会话');
+  out('  /sessions             列出最近会话');
+  out('  /use <会话id>         切换到已有会话');
+  out('  /model [提供方名]     查看或切换模型提供方（对应 config.providers）');
+  out('  /memory <查询>        搜索长期记忆');
+  out('  /remember <内容>      手动保存一条长期记忆');
+  out('  /forget <记忆id>      删除一条长期记忆');
+  out('  /profile              查看用户档案');
+  out('  /tools                列出可用工具');
+  out('  /exit 或 /quit        退出（Ctrl+C 中止当前运行/退出）');
+  out('');
+  out(dim('提示：工具执行前会显示审批信息；普通对话/只读工具无需确认。'));
+}
+
+async function cmdChat(positional, flags) {
+  if (!process.stdin.isTTY) {
+    const text = (await readStdin()).trim();
+    if (!text) {
+      errOut('错误：非交互模式下没有收到输入。');
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = await runOneShot(text, flags);
+    return;
+  }
+
+  const runtime = await openRuntime({ home: flags.home, connectMcp: true });
+  const { config, memory, registry } = runtime;
+  const autoApprove = flagBool(flags.yes) || flagBool(flags.y);
+  let providerName = typeof flags.provider === 'string' && flags.provider ? flags.provider : config.provider;
+  let provider = runtime.getProvider(providerName);
+
+  let session = null;
+  if (flags.session) {
+    session = memory.getSession(String(flags.session));
+    if (!session) {
+      errOut(red(`会话不存在：${flags.session}`));
+      await runtime.close();
+      process.exitCode = 1;
+      return;
+    }
+  } else {
+    session = memory.createSession({ title: '新会话', model: provider.model || '' });
+  }
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true, historySize: 200 });
+  const reader = new LineReader(rl, process.stdout);
+  let activeController = null;
+  rl.on('SIGINT', () => {
+    if (activeController) {
+      out('');
+      out(yellow('正在取消当前运行…'));
+      activeController.abort();
+    } else {
+      rl.close();
+    }
+  });
+
+  out('');
+  out(bold(`SPA · 超级个人智能体 v${VERSION}`));
+  out(dim(`模型：${providerName} / ${provider.model} · 会话：${session.id}`));
+  out(dim('输入 /help 查看会话内命令，/exit 退出。'));
+  if (runtime.mcpManager && Object.keys(runtime.mcpManager.errors || {}).length > 0) {
+    for (const [srv, msg] of Object.entries(runtime.mcpManager.errors)) {
+      errOut(yellow(`[MCP] ${srv} 连接失败：${truncate(msg, 200)}`));
+    }
+  }
+  out('');
+
+  const approve = async ({ tool, args, risk }) => {
+    if (autoApprove) return true;
+    const ans = await reader.next(yellow(`\n${approvalSummary({ tool, args, risk })}`));
+    return isApproved(ans);
+  };
+
+  let firstTurn = session.title === '新会话';
+
+  while (true) {
+    const line = await reader.next(bold('你 › '));
+    if (line === null) break;
+    const input = line.trim();
+    if (!input) continue;
+
+    if (input === '/exit' || input === '/quit' || input === '/q') break;
+    if (input === '/help' || input === '/?') {
+      chatHelp();
+      continue;
+    }
+    if (input === '/new') {
+      session = memory.createSession({ title: '新会话', model: provider.model || '' });
+      firstTurn = true;
+      out(green(`已开始新会话：${session.id}`));
+      continue;
+    }
+    if (input === '/sessions') {
+      const list = memory.listSessions({ limit: 15 });
+      out(dim('最近会话：'));
+      for (const s of list) out(`  ${s.id === session.id ? cyan('●') : ' '} ${s.id}  ${truncate(s.title, 36)}  ${dim(`${s.messageCount ?? '?'} 条`)}`);
+      continue;
+    }
+    if (input.startsWith('/use')) {
+      const id = input.slice(4).trim();
+      const found = memory.getSession(id);
+      if (!found) {
+        out(red(`找不到会话：${id}`));
+      } else {
+        session = found;
+        firstTurn = false;
+        out(green(`已切换到会话 ${session.id}（${truncate(session.title, 40)}）`));
+      }
+      continue;
+    }
+    if (input === '/model' || input.startsWith('/model ')) {
+      const target = input.slice(6).trim();
+      if (!target) {
+        for (const p of listProviders(config, process.env)) {
+          out(`  ${p.name === providerName ? cyan('●') : ' '} ${p.name}  ${p.model}  ${p.baseUrl}  ${p.ready ? green('就绪') : yellow('未就绪')}`);
+        }
+      } else {
+        try {
+          const next = runtime.getProvider(target);
+          providerName = target;
+          provider = next;
+          out(green(`已切换模型提供方：${providerName} / ${provider.model}`));
+        } catch (e) {
+          out(red(`切换失败：${e.message}`));
+        }
+      }
+      continue;
+    }
+    if (input === '/memory' || input.startsWith('/memory ')) {
+      const query = input.slice(7).trim();
+      const found = query ? await memory.searchMemories(query, { k: 8 }) : memory.listMemories({ limit: 8 });
+      printMemoryList(found, { showScore: Boolean(query) });
+      continue;
+    }
+    if (input.startsWith('/remember ')) {
+      const content = input.slice(10).trim();
+      const r = await memory.addMemory({ content, source: 'cli' });
+      out(green(`记忆${r.action === 'merged' ? '已合并' : '已保存'}：${r.id}`));
+      continue;
+    }
+    if (input.startsWith('/forget ')) {
+      const id = input.slice(8).trim();
+      out(memory.deleteMemory(id) ? green(`已删除记忆 ${id}`) : yellow(`未找到记忆 ${id}`));
+      continue;
+    }
+    if (input === '/profile') {
+      const entries = memory.listProfile();
+      if (!entries.length) out(dim('（档案为空）'));
+      for (const p of entries) out(`  ${bold(p.key)}: ${p.value}`);
+      continue;
+    }
+    if (input === '/tools') {
+      for (const t of registry.list()) out(`  ${t.risk.padEnd(7)} ${t.name}${t.source === 'mcp' ? dim(' [mcp]') : ''}`);
+      continue;
+    }
+    if (input.startsWith('/')) {
+      out(yellow('未知命令。输入 /help 查看可用命令。'));
+      continue;
+    }
+
+    if (firstTurn) {
+      try {
+        const updated = memory.updateSession(session.id, { title: oneLineTitle(input), model: provider.model || undefined });
+        if (updated) session = updated;
+        firstTurn = false;
+      } catch { /* title update is cosmetic */ }
+    }
+
+    const controller = new AbortController();
+    activeController = controller;
+    const printer = makeToolEventPrinter({ jsonMode: false });
+    const agent = new Agent({
+      memory,
+      provider,
+      registry,
+      config,
+      workspace: config.agent.workspace,
+      onApproval: approve,
+      logger: { debug() {} },
+    });
+    try {
+      const result = await agent.run({
+        sessionId: session.id,
+        input,
+        signal: controller.signal,
+        onEvent: printer.onEvent,
+        onApproval: approve,
+      });
+      printer.ensureNewline();
+      if (!result.answer || !result.answer.trim()) out(dim('（模型没有返回文本）'));
+    } catch (e) {
+      printer.ensureNewline();
+      if (controller.signal.aborted || e?.name === 'AbortError' || e?.code === 'ABORTED') {
+        out(yellow('[已取消]'));
+      } else {
+        errOut(red(`[错误] ${e?.message || e}`));
+      }
+    } finally {
+      activeController = null;
+    }
+    out('');
+  }
+
+  reader.close();
+  await runtime.close();
+  out(dim('再见。'));
+}
+
+// ---------------------------------------------------------------------------
+// serve / desktop
+// ---------------------------------------------------------------------------
+function openBrowser(url) {
+  try {
+    if (process.platform === 'win32') {
+      spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } else if (process.platform === 'darwin') {
+      spawn('open', [url], { detached: true, stdio: 'ignore' }).unref();
+    } else {
+      spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }).unref();
+    }
+  } catch { /* browser open is best effort */ }
+}
+
+async function cmdServe(positional, flags) {
+  let port;
+  if (flags.port !== undefined) {
+    port = Number(flags.port);
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      errOut('错误：--port 必须是 0–65535 的整数');
+      process.exitCode = 1;
+      return;
+    }
+  }
+  const srv = await startServer({
+    home: flags.home,
+    ...(port !== undefined ? { port } : {}),
+    ...(typeof flags.host === 'string' ? { host: flags.host } : {}),
+  });
+  if (flagBool(flags.open)) openBrowser(srv.url);
+  out(dim(`Web 界面：${srv.url}  ·  按 Ctrl+C 停止`));
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    try {
+      await srv.close();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+  await new Promise(() => {});
+}
+
+async function cmdDesktop(positional, flags) {
+  if (flagBool(flags.help)) {
+    out('用法：spa desktop [--smoke]');
+    out('启动 SPA 系统级悬浮会话框（Electron）。默认全局快捷键 Ctrl/Cmd+Shift+Space。');
+    return;
+  }
+  const require = createRequire(import.meta.url);
+  let electronPath;
+  try {
+    electronPath = require('electron');
+  } catch {
+    errOut('错误：尚未安装 Electron 桌面外壳依赖。请在项目目录运行：npm install');
+    process.exitCode = 1;
+    return;
+  }
+  if (typeof electronPath !== 'string' || !fs.existsSync(electronPath)) {
+    errOut('错误：找不到 Electron 可执行文件，请重新运行 npm install。');
+    process.exitCode = 1;
+    return;
+  }
+  const mainFile = path.join(ROOT, 'desktop', 'main.cjs');
+  if (!fs.existsSync(mainFile)) {
+    errOut('错误：找不到 desktop/main.cjs。请先构建桌面外壳。');
+    process.exitCode = 1;
+    return;
+  }
+  const env = { ...process.env };
+  if (flagBool(flags.smoke)) env.SPA_SMOKE = '1';
+  const child = spawn(electronPath, [mainFile], { stdio: 'inherit', env, windowsHide: false });
+  const code = await new Promise((resolve) => {
+    child.on('error', (e) => {
+      errOut(red(`启动桌面应用失败：${e.message}`));
+      resolve(1);
+    });
+    child.on('exit', (c, sig) => resolve(c === null ? (sig ? 1 : 0) : c));
+  });
+  process.exitCode = code;
+}
+
+// ---------------------------------------------------------------------------
+// memory / profile / sessions / tools / ingest
+// ---------------------------------------------------------------------------
+async function cmdMemory(positional, flags) {
+  const sub = positional[0] || 'list';
+  const rest = positional.slice(1);
+  if (sub === 'help' || sub === '--help') {
+    out('用法：spa memory list | search <查询> | add <内容> | forget <id> | stats | export');
+    return;
+  }
+  const runtime = await openRuntime({ home: flags.home });
+  const { memory, config } = runtime;
+  try {
+    if (sub === 'list') {
+      const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 30;
+      const memories = memory.listMemories({
+        limit,
+        ...(typeof flags.kind === 'string' ? { kind: flags.kind } : {}),
+      });
+      printMemoryList(memories);
+    } else if (sub === 'search') {
+      const query = rest.join(' ').trim();
+      if (!query) throw new Error('用法：spa memory search "<查询>"');
+      const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 10;
+      const memories = await memory.searchMemories(query, { k: limit, ...(typeof flags.kind === 'string' ? { kind: flags.kind } : {}) });
+      printMemoryList(memories, { showScore: true });
+    } else if (sub === 'add') {
+      let content = rest.join(' ').trim();
+      if (!content && !process.stdin.isTTY) content = (await readStdin()).trim();
+      if (!content) throw new Error('用法：spa memory add "<内容>"');
+      let importance = flags.importance !== undefined ? Number(flags.importance) : 0.6;
+      if (!Number.isFinite(importance)) throw new Error('--importance 必须是 0–1 的数字');
+      importance = Math.min(1, Math.max(0, importance));
+      const result = await memory.addMemory({
+        content,
+        kind: typeof flags.kind === 'string' && flags.kind ? flags.kind : 'fact',
+        importance,
+        source: 'cli',
+      });
+      if (result.action === 'skipped') {
+        out(yellow('内容为空，未保存。'));
+      } else {
+        out(green(`已${result.action === 'merged' ? '合并到已有记忆' : '保存'}：${result.id ?? result.memory?.id}`));
+        if (result.memory) out(dim(`  ${truncate(result.memory.content, 200)}`));
+      }
+    } else if (sub === 'forget' || sub === 'delete' || sub === 'remove') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa memory forget <id>');
+      const ok = memory.deleteMemory(id);
+      out(ok ? green(`已删除记忆 ${id}`) : yellow(`未找到记忆 ${id}`));
+    } else if (sub === 'stats') {
+      out(JSON.stringify(memory.memoryStats(), null, 2));
+    } else if (sub === 'export') {
+      const data = memory.exportData();
+      if (flags.out === '-') {
+        out(JSON.stringify(data, null, 2));
+      } else {
+        const exportsDir = path.join(config.home, 'exports');
+        fs.mkdirSync(exportsDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const file = typeof flags.out === 'string' && flags.out ? path.resolve(String(flags.out)) : path.join(exportsDir, `spa-export-${stamp}.json`);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+        out(green(`已导出：${file}`));
+        out(dim(`  会话 ${data.sessions?.length ?? 0} · 消息 ${data.messages?.length ?? 0} · 记忆 ${data.memories?.length ?? 0} · 档案 ${data.profile?.length ?? 0}`));
+      }
+    } else {
+      throw new Error(`未知 memory 子命令：${sub}（可用：list/search/add/forget/stats/export）`);
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
+async function cmdProfile(positional, flags) {
+  const sub = positional[0] || 'list';
+  const rest = positional.slice(1);
+  const runtime = await openRuntime({ home: flags.home });
+  const { memory } = runtime;
+  try {
+    if (sub === 'list') {
+      const entries = memory.listProfile();
+      if (!entries.length) {
+        out(dim('（用户档案为空。使用 spa profile set <key> "<value>" 添加，或在对话中让 SPA 记住。）'));
+      } else {
+        for (const p of entries) out(`${cyan(p.key)}: ${p.value}  ${dim(`(importance ${p.importance ?? '?'})`)}`);
+      }
+    } else if (sub === 'set') {
+      const key = rest[0];
+      const value = rest.slice(1).join(' ').trim();
+      if (!key || !value) throw new Error('用法：spa profile set <key> "<value>"');
+      let importance;
+      if (flags.importance !== undefined) {
+        importance = Number(flags.importance);
+        if (!Number.isFinite(importance)) throw new Error('--importance 必须是 0–1 的数字');
+        importance = Math.min(1, Math.max(0, importance));
+      }
+      const entry = memory.setProfile(key, value, importance !== undefined ? { importance } : undefined);
+      out(green(`已更新档案 ${key}`));
+      if (entry) out(`  ${entry.key}: ${entry.value}`);
+    } else if (sub === 'delete' || sub === 'remove') {
+      const key = rest[0];
+      if (!key) throw new Error('用法：spa profile delete <key>');
+      out(memory.deleteProfile(key) ? green(`已删除档案字段 ${key}`) : yellow(`未找到档案字段 ${key}`));
+    } else {
+      throw new Error(`未知 profile 子命令：${sub}（可用：list/set/delete）`);
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
+function labelRole(role) {
+  switch (role) {
+    case 'user': return '你';
+    case 'assistant': return 'SPA';
+    case 'tool': return '工具';
+    default: return role;
+  }
+}
+
+async function cmdSessions(positional, flags) {
+  const sub = positional[0] || 'list';
+  const rest = positional.slice(1);
+  const runtime = await openRuntime({ home: flags.home });
+  const { memory, config } = runtime;
+  try {
+    if (sub === 'list') {
+      const sessions = memory.listSessions({ limit: 50 });
+      if (!sessions.length) out(dim('（还没有会话。运行 spa chat 开始第一次对话。）'));
+      for (const s of sessions) {
+        out(`${cyan(s.id)}  ${s.updatedAt || ''}  ${dim(`${s.messageCount ?? 0} 条`)}  ${truncate(s.title, 50)}`);
+        if (s.preview) out(dim(`    ${truncate(s.preview, 90)}`));
+      }
+    } else if (sub === 'show') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa sessions show <id>');
+      const session = memory.getSession(id);
+      if (!session) throw new Error(`会话不存在：${id}`);
+      out(bold(`会话 ${session.id} · ${session.title}`));
+      if (session.model) out(dim(`模型：${session.model} · 更新于 ${session.updatedAt}`));
+      const summary = memory.getSessionSummary(id);
+      if (summary?.summary) out(dim(`摘要：${summary.summary}`));
+      out('');
+      for (const m of memory.getMessages(id)) {
+        const who = labelRole(m.role);
+        if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
+          out(`${bold(who)}: ${m.content ? truncate(m.content, 300) + ' ' : ''}${dim(`[调用工具: ${m.toolCalls.map((t) => t.name).join(', ')}]`)}`);
+        } else if (m.role === 'tool') {
+          out(`${dim(who + ' ' + (m.name || ''))}: ${truncate(m.content, 300)}`);
+        } else {
+          out(`${bold(who)}: ${truncate(m.content, 600)}`);
+        }
+      }
+    } else if (sub === 'rename') {
+      const id = rest[0];
+      const title = rest.slice(1).join(' ').trim();
+      if (!id || !title) throw new Error('用法：spa sessions rename <id> "<标题>"');
+      const session = memory.updateSession(id, { title });
+      if (!session) throw new Error(`会话不存在：${id}`);
+      out(green(`已重命名：${session.title}`));
+    } else if (sub === 'delete' || sub === 'remove' || sub === 'rm') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa sessions delete <id>');
+      const ok = memory.deleteSession(id);
+      out(ok ? green(`已删除会话 ${id}`) : yellow(`会话不存在：${id}`));
+    } else if (sub === 'export') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa sessions export <id> [--out 文件]');
+      const session = memory.getSession(id);
+      if (!session) throw new Error(`会话不存在：${id}`);
+      const data = {
+        session,
+        messages: memory.getMessages(id),
+        summary: memory.getSessionSummary(id),
+        exportedAt: new Date().toISOString(),
+      };
+      if (flags.out === '-') {
+        out(JSON.stringify(data, null, 2));
+      } else if (typeof flags.out === 'string' && flags.out) {
+        const file = path.resolve(flags.out);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n', 'utf8');
+        out(green(`已导出：${file}`));
+      } else {
+        out(JSON.stringify(data, null, 2));
+      }
+    } else {
+      throw new Error(`未知 sessions 子命令：${sub}（可用：list/show/rename/delete/export）`);
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
+async function cmdTools(flags) {
+  const runtime = await openRuntime({ home: flags.home, connectMcp: true });
+  try {
+    const { registry, mcpManager } = runtime;
+    if (mcpManager && Object.keys(mcpManager.errors || {}).length > 0) {
+      for (const [srv, msg] of Object.entries(mcpManager.errors)) {
+        errOut(yellow(`[MCP] ${srv} 连接失败：${truncate(msg, 200)}`));
+      }
+    }
+    const tools = registry.list();
+    out(bold(`可用工具（${tools.length}）`));
+    for (const t of tools) {
+      const riskTag = t.risk === 'read' ? dim(t.risk.padEnd(7)) : t.risk === 'exec' ? red(t.risk.padEnd(7)) : yellow(t.risk.padEnd(7));
+      out(`  ${riskTag} ${bold(t.name)}${t.source === 'mcp' ? dim(' [mcp]') : ''}`);
+      const desc = String(t.description || '').split('\n')[0];
+      if (desc) out(dim(`          ${truncate(desc, 110)}`));
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
+async function cmdIngest(positional, flags) {
+  const paths = positional.filter((p) => typeof p === 'string' && p.trim());
+  if (!paths.length) {
+    errOut('用法：spa ingest <文件或目录...> [--max-files N]');
+    process.exitCode = 1;
+    return;
+  }
+  // Explicit user command: only ingest_path is allowed, with outside-workspace paths enabled.
+  const runtime = await openRuntime({
+    home: flags.home,
+    configOverride: { tools: { allow: ['ingest_path'], allowOutsideWorkspace: true } },
+  });
+  // Make other tools literally unavailable in this short-lived runtime.
+  for (const name of runtime.registry.names()) {
+    if (name !== 'ingest_path') runtime.registry.tools.delete(name);
+  }
+  try {
+    for (const p of paths) {
+      const abs = path.resolve(process.cwd(), p);
+      const args = { path: abs };
+      const maxFiles = Number(flags['max-files']);
+      if (Number.isFinite(maxFiles) && maxFiles > 0) args.max_files = Math.round(maxFiles);
+      const result = await runtime.registry.execute('ingest_path', args, {
+        sessionId: 'cli-ingest',
+        onApproval: async (req) => req?.tool === 'ingest_path',
+      });
+      if (result.ok) {
+        out(green(`已索引：${abs}`));
+        if (result.output) out(result.output);
+      } else {
+        errOut(red(`索引失败：${abs}\n${result.error || ''}`));
+        process.exitCode = 1;
+      }
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 0) {
+    printHelp();
+    return;
+  }
+  const command = argv[0];
+  const { positional, flags } = parseArgs(argv.slice(1));
+
+  if (command === 'help' || command === '--help' || command === '-h') {
+    printHelp();
+    return;
+  }
+  if (command === '--version' || command === '-v' || command === 'version') {
+    out(`SPA v${VERSION}`);
+    return;
+  }
+
+  switch (command) {
+    case 'init':
+      await cmdInit();
+      break;
+    case 'doctor':
+      await cmdDoctor(flags);
+      break;
+    case 'ask':
+      await cmdAsk(positional, flags);
+      break;
+    case 'chat':
+      await cmdChat(positional, flags);
+      break;
+    case 'serve':
+      await cmdServe(positional, flags);
+      break;
+    case 'desktop':
+      await cmdDesktop(positional, flags);
+      break;
+    case 'memory':
+    case 'mem':
+      await cmdMemory(positional, flags);
+      break;
+    case 'profile':
+      await cmdProfile(positional, flags);
+      break;
+    case 'sessions':
+    case 'session':
+      await cmdSessions(positional, flags);
+      break;
+    case 'tools':
+      await cmdTools(flags);
+      break;
+    case 'ingest':
+      await cmdIngest(positional, flags);
+      break;
+    default:
+      errOut(`未知命令：${command}`);
+      printHelp();
+      process.exitCode = 1;
+  }
+}
+
+const entryPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
+const cliPath = fileURLToPath(import.meta.url);
+const isDirectRun = Boolean(entryPath) && (
+  process.platform === 'win32'
+    ? entryPath.toLowerCase() === cliPath.toLowerCase()
+    : entryPath === cliPath
+);
+
+if (isDirectRun) {
+  main().catch((err) => {
+    errOut(red(`错误：${err?.message || err}`));
+    if (process.env.SPA_DEBUG) errOut(err?.stack || '');
+    process.exitCode = 1;
+  });
+}

@@ -1,0 +1,57 @@
+# SPA 路线图
+
+本文基于 [研究备忘录 §3 的 S1–S22 采纳建议](research/super-agent-ideas.md) 与 v0.1.0 实际代码状态编写。**所有列出的后续条目均为「未实现」**，不把已交付能力包装成规划。
+
+## v0.1.0 已完成清单
+
+| 模块 | 已交付能力 |
+| --- | --- |
+| Agent Core | 单会话同步 Agentic Loop（`context.maxSteps = 24`）、流式文本/思考/工具调用、顺序工具执行、滚动对话摘要压缩（`context.maxChars = 48000`）、每轮自动记忆与档案抽取（`memory.autoExtract`）、取消运行中任务 |
+| 模型层 | `openai-compatible`（Ollama / OpenAI / DeepSeek / OpenRouter / LM Studio / 任意兼容端点）与 `anthropic` 两类 Provider；SSE 解析、分片工具调用拼接、429/5xx 有限重试、token 统计、错误脱敏 |
+| 记忆子系统 | SQLite WAL 单库 `spa.db`；`hashed` 离线 384 维特征向量与可选 OpenAI 兼容 `/embeddings`；FTS5 trigram + 向量混合检索与四因子打分；同 kind 去重、相似自动链接、`supersedeMemory`、用户档案 `profile`、会话消息与摘要、追加式 `audit`、JSON 导出 |
+| 工具系统 | `ToolRegistry` 参数校验、超时与输出截断、五级风险（`read`/`write`/`exec`/`privacy`/`network`；默认仅 `read` 自动放行，`clipboard_read` 属 `privacy`，显式 `allow` 可放行）与 `ask`/`allow`/`deny` 审批、allow/deny 列表、工作区边界/符号链接逃逸检查/Windows ADS 拒绝；15 个内置工具（文件、Shell、HTTP、剪贴板、时间、记忆/档案、文档导入）；超时或取消时终止进程树、`ingest_path` 可取消并检查单文件元数据 |
+| MCP 桥接 | 零依赖 stdio JSON-RPC `2024-11-05` 客户端与 `McpManager`；`mcp__<server>__<tool>` 命名、tools/list 分页、ping 响应、失败隔离、Windows 子进程树清理、4MB stdout 上限、stderr/错误摘要截断与脱敏 |
+| 服务与 API | 本地 HTTP/SSE（默认 `127.0.0.1:8765`）、Host 检查、精确同源 `Origin` 校验（拒绝 `Origin: null` 与跨端口 loopback）与变更请求强制 `application/json`（CSRF 防护）、静态文件 `realpath` 边界、未预期错误泛化、180s 审批超时、会话/消息/记忆/档案/工具/审计 API、`/healthz` |
+| 三种入口 | CLI（init/doctor/chat/ask/serve/desktop/memory/profile/sessions/tools/ingest）、纯静态中文 Web UI（SSE 流式渲染、审批卡片、记忆与档案面板）、Electron 无边框悬浮窗（全局热键 + 托盘 + 置顶 + 失焦隐藏） |
+| 安全与隐私 | 记忆/摘要不可信数据定界与转义、CLI 完整参数审批（上限 8000 字符并提示未显示部分）、`ingest` 最小权限、POSIX 目录 `0700`/数据库 `0600`、embedding 密钥按调用解析与错误脱敏、Web UI 所有非 GET 请求统一 JSON Content-Type；独立审计 14 条发现（4 Medium / 8 Low / 2 Info）除 W13-13 为已知限制外均已修复/加固，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+| 质量验证 | 117 项 hermetic 自动化测试（115 通过、0 失败、2 项 POSIX 专用权限断言在 Windows 跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS/Linux 真机与真实远程模型 API 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+
+已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证且 `autoExtract` 自动写入无逐条确认；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
+
+## 后续方向（均标注「未实现」）
+
+### P1：投入产出比最高的补齐
+
+| 编号 | 主题 | 状态 | 计划内容 |
+| --- | --- | --- | --- |
+| S9 | Core / Recall / Archival 显式分层 | **未实现** | 把 `profile` 升级为带字符上限的多块结构（如 `human` / `persona` / `active_task`），在系统提示中注入 `memoryStats()` 统计；新增 `profile_patch` 工具 |
+| S14 | 记忆冲突与时序有效性 | **未实现** | `memories` 增加 `validFrom` / `validTo` / `supersededReason`；抽取输出 `add`/`update`/`invalidate` 操作，自动 `supersedeMemory` 关闭矛盾旧记忆，检索支持 `asOf` |
+| S17 | 失败反思与自修正闭环 | **未实现** | 只读工具失败时允许一次带错误摘要的 `reflection_step` 重新规划，把教训写为 `insight` 记忆；提供结果校验工具 |
+| S18 | 确定性 Hooks 与命令级策略 | **未实现** | `config.tools.hooks`（`preToolUse`/`postToolUse`/`stop`）与 `denyRules`，支持 `shell_exec` 命令模式匹配，在 `ToolRegistry.execute` 内确定性阻断 |
+| S19 | 并行安全工具调用 | **未实现** | `context.maxParallelToolCalls`，标记只读工具 `parallelSafe`，并行执行只读、写/exec 作屏障；SSE 用 `id` 配对 |
+| S8 | 外部 Watchdog / 停滞检测 | **未实现** | 记录每步 `lastProgressAt` 与重复工具调用哈希，连续无进展则中断并写 `audit({type:'watchdog_stop'})` |
+| S3 | Inline & Spill 上下文与链式召回 | **未实现** | 上下文装配改为「内联 ID + 首段摘要，超预算 Spill 到 `memory_search` 续读入口」；检索返回 `nextCursor` / `linkedIds` 支持多跳 |
+| S5 | 异步 `start()` / `stop()` 与后台作业 | **未实现** | `shell_exec.run_in_background` + `job_output` / `job_list` / `job_kill`；运行中允许继续提交新消息 |
+| S1 | Router / Worker 双层与任务委派 | **未实现** | `Task` / `Worker` 与 `delegated_run` 工具，Worker 独立 `sessionId` 与受限工具集，只回传摘要；多 run 并发与 `POST /api/tasks` |
+| S22 | 审计事件规范与可观测性 | **未实现** | 固定 `audit` 事件类型（含 `approval_decision`）、`GET /api/audit?type=&since=` 过滤、`GET /api/stats` 汇总成功率/步数/token 与保留策略 |
+
+### P2：迈向主动、自进化的个人智能体
+
+| 编号 | 主题 | 状态 | 计划内容 |
+| --- | --- | --- | --- |
+| S10 | 离线 Dreaming / Sleep-time | **未实现** | `src/memory/dreaming.js` + `POST /api/dream`，空闲时对照消息校验记忆、合并重复、关闭矛盾、生成 `insight`，预览确认后应用 |
+| S16 | 可执行技能库与自编译 | **未实现** | `skills/` 与 `SKILL.md` 渐进披露、`skill_list` / `skill_load`；从已验证轨迹编译候选技能，人工准入并版本化 |
+| S4 | 受控主动执行 | **未实现** | `agent.proactive`（默认关闭），仅对高置信候选做只读准备并入 `source:'proactive'` 记忆，经用户确认后交付；SSE `proactive_suggestion` |
+| S2 | Thread / Trigger 订阅直通 | **未实现** | `threads` / `subscriptions` / `triggers` 表与 Fast Path / Slow Path 事件分发 |
+| S13 | 记忆链接演化与类型化关系 | **未实现** | `supports` / `contradicts` / `causes` / `refines` 关系、按 relation 过滤、`evolveMemory(id)` 并写审计留痕 |
+| S15 | 实体/关键词/时间四信号检索 | **未实现** | `entities` 列、实体重叠打分、时间意图解析与 top-N 重排 |
+| S20 | MCP 规范演进与能力扩展 | **未实现**（`nextCursor` 与 server→client `ping` 已实现） | `listResources` / `listPrompts` / `readResource`，协商新规范 `server/discover` 与 `_meta.protocolVersion`，支持 Streamable HTTP 传输，细化 MCP 工具风险分级 |
+| S21 | 系统级助手操作规范 | **未实现** | 桌面系统通知、全局暂停热键、文件写入 diff 预览卡片、项目 `AGENTS.md` 规范按需加载 |
+
+## 指导原则
+
+后续演进保持 v0.1.0 的核心约束（参考 [研究备忘录 §0 / §3.1](research/super-agent-ideas.md#0-诚实性声明与核心结论)）：
+
+- **local-first**：`spa.db` 仍是唯一持久状态，零第三方核心依赖，执行环境留在用户机器；不为了概念引入云端依赖。
+- **隐私与安全**：密钥仅经 `env:VAR` 解析；审批策略与工作区边界不可被后续 Hook 放宽；会额外调用 LLM 的能力（S4/S10）必须默认关闭或显式确认。
+- **少打扰，多成事**：以人的注意力为稀缺资源，主动/后台能力只在规则允许时行动，结果可预览、可撤销、可审计。

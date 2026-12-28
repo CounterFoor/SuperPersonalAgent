@@ -1,0 +1,28 @@
+# dependencies & binaries
+node_modules/
+dist/
+out/
+
+# local runtime data & secrets
+.env
+.env.*
+!.env.example
+.spa/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+
+# internal build coordination / logs (not part of the public project)
+ops/
+AGENTS.md
+.memsearch/
+
+# editors & OS noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+coverage/
+tmp/

@@ -1,0 +1,259 @@
+# SPA — 模块接口契约（v0.1.0）
+
+这份文档描述 **Super Personal Agent (SPA)** 各模块之间稳定的接口与不变量。它是实现、测试与二次开发的参考；与安全策略相关的细节以 [SECURITY.md](SECURITY.md) 和 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) 为准，整体结构与设计决策见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+
+## 0. 产品与模块地图
+
+SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Ollama / 任意 OpenAI 兼容端点 / Anthropic）之上运行 Agentic Loop，通过分层记忆跨会话记住用户，在审批策略下调用内置工具与 MCP 工具，并能从 CLI、浏览器与系统级悬浮窗（Electron：全局热键 + 托盘）使用。所有个人数据保存在本机 SQLite 数据库，只发送给你配置的模型服务商。
+
+| 模块 | 位置 | 职责 |
+|---|---|---|
+| 配置 | `src/config.js` | 目录/默认配置、`config.json`、密钥占位符解析 |
+| 记忆 | `src/memory/{index,embeddings,consolidation}.js` | SQLite 存储（会话、消息、记忆、画像、链接、审计）、向量/词法混合检索、反思抽取与摘要 |
+| 模型 | `src/providers/{index,common,openai,anthropic}.js` | 流式对话、工具调用、重试与错误归一 |
+| 工具 | `src/tools/{index,builtin}.js` | 工具注册表、审批策略、参数校验、超时/截断、15 个内置工具 |
+| MCP | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与管理器 |
+| 核心 | `src/core/agent.js` | Agentic Loop、系统提示、记忆注入、审批桥、会话持久化、压缩、自动提取 |
+| 服务 | `src/server/index.js` | 本地 HTTP + SSE API、静态资源、run/审批编排 |
+| Web UI | `src/web/{index.html,styles.css,app.js,favicon.svg}` | 无构建、无 CDN 的中文 SPA |
+| 桌面 | `desktop/{main.cjs,preload.cjs}` | Electron 无边框悬浮窗、热键、托盘、失焦隐藏 |
+| CLI | `src/cli.js` | `init / ask / chat / serve / doctor / memory / profile / sessions / tools / ingest / mcp / desktop` 等命令 |
+
+## 1. 全局约定
+
+- 运行时：Node.js >= 22.13（开发与验证使用 Node 24.15），ESM，无构建步骤。
+- 核心运行时**零第三方依赖**，仅使用 `node:` 内置模块（`node:sqlite`、`node:test`、全局 `fetch` 等）；唯一 devDependency 是桌面壳的 Electron。
+- 跨平台目标：Windows 10/11 与 macOS；Linux 在合理范围内支持。路径与 shell 调用按 `process.platform` 分支。
+- 测试：`node:test` + `node:assert/strict`，通过 `npm test` 运行。测试必须自洽（临时目录、本地 mock 服务），不访问真实网络、不需要 API Key；仅在 POSIX 上成立的断言在 Windows 跳过。
+- 代码：小文件、清晰错误、对 I/O 防御性处理；标识符/注释以英文为主，界面与 CLI 文案为中文。
+- 密钥：配置和日志中不出现明文密钥；`config.json` 用 `env:VAR` / `${VAR}` 占位并在调用时解析。
+
+## 2. 配置（`src/config.js`）
+
+导出 `loadConfig({ home?, env? })`、`ensureHome(home, env?)`、`resolveHome(env?)`、`resolveSecret(value, env?)`、`getProviderConfig(config, name?)`、`redactSecrets(text)`。`config.home` 与 `config.dataDir` 为运行时字段。默认配置位于 `~/.spa/config.json`（或 `SPA_HOME`）。POSIX 上数据目录为 `0700`；首次创建 `spa.db` 为 `0600`。
+
+```jsonc
+{
+  "home": "C:/Users/x/.spa",                  // 运行时注入
+  "dataDir": ".../data",                      // 运行时注入
+  "server": { "host": "127.0.0.1", "port": 8765 },
+  "provider": "ollama",
+  "providers": {
+    "ollama": { "type": "openai-compatible", "baseUrl": "http://127.0.0.1:11434/v1", "model": "qwen3:8b", "apiKey": "" },
+    "openai": { "type": "openai-compatible", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "apiKey": "env:OPENAI_API_KEY" },
+    "anthropic": { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "model": "claude-sonnet-4-5", "apiKey": "env:ANTHROPIC_API_KEY" }
+  },
+  "context": { "maxChars": 48000, "keepRecentMessages": 10, "maxSteps": 24, "maxTokens": 2048, "temperature": 0.4, "requestTimeoutMs": 180000 },
+  "memory": { "autoExtract": true, "topK": 6, "maxInjectChars": 4500, "dedupeThreshold": 0.92, "linkThreshold": 0.55, "halfLifeDays": 30 },
+  "embedding": { "provider": "hashed", "dims": 384, "baseUrl": "", "model": "", "apiKey": "" },
+  "tools": { "approval": "ask", "allow": [], "deny": [], "timeoutMs": 30000, "maxOutputChars": 12000, "allowOutsideWorkspace": false, "workspace": "" },
+  "mcp": { "servers": {} },                   // name -> { command, args, env, cwd, timeoutMs }
+  "ui": { "hotkey": "CommandOrControl+Shift+Space", "alwaysOnTop": true, "hideOnBlur": true, "width": 620, "height": 780 },
+  "agent": { "name": "SPA", "workspace": "" } // workspace 为空时使用启动目录
+}
+```
+
+`resolveSecret` 与嵌入模块每次调用都会解析 `env:VAR`、`${VAR}`，其余按字面量处理，因此在运行中更换环境变量无需重载模块。`redactSecrets` 会遮盖 `sk-…`、`Bearer …`、`key=…` 等模式。
+
+## 3. 记忆子系统（`src/memory/*`）
+
+```js
+import { MemoryStore } from '../memory/index.js';
+import { createEmbedder, cosine } from '../memory/embeddings.js';
+import { extractMemories, summarizeMessages } from '../memory/consolidation.js';
+
+const embedder = createEmbedder(config.embedding, { env: process.env }); // { id, dims, embed(texts[])=>Promise<number[][]> }
+const store = new MemoryStore({ dbPath, embedder, config });
+await store.init();
+```
+
+### 3.1 `MemoryStore`
+
+除标注 `async` 外均为同步方法。数据库使用 `node:sqlite` 的 `DatabaseSync`，开启 WAL、外键与 busy timeout；FTS 表初始化失败或不可用时退化为 LIKE/词重叠。
+
+**会话与消息**
+- `createSession({ title?, model? }) → { id, title, model, createdAt, updatedAt }`；`id` 为 UUID，默认标题「新会话」。
+- `getSession(id)`、`listSessions({ limit = 50 })`（按更新时间倒序，含 `messageCount`、首条用户消息截断的 `preview`）、`updateSession(id, { title?, model? })`、`deleteSession(id)`（级联消息）、`touchSession(id)`。
+- `addMessage(sessionId, { role, content = '', toolCalls = null, toolCallId = null, name = null, metadata = null }) → message`。`role ∈ user|assistant|tool|system`，`seq` 在会话内从 1 自增；`toolCalls` / `metadata` 以 JSON 存储并在读取时解析。
+- `getMessages(sessionId, { limit = 200, beforeSeq = null })`：按 `seq` 升序；给定 `limit` 时返回**最后** N 条，仍升序。
+- `getSessionSummary(sessionId) → { summary, upToSeq, updatedAt } | null`；`setSessionSummary(sessionId, summary, upToSeq = null)`。
+
+**长期记忆**
+- `async addMemory({ content, kind = 'fact', importance = 0.5, source = 'user', tags = [], sessionId = null, dedupe = true }) → { id, action: 'added'|'merged'|'skipped', memory }`
+  - `kind ∈ fact | preference | profile | event | procedure | insight | document`；空内容返回 `skipped`。
+  - 计算 embedding（失败则退化到确定性 fallback 向量，仍会保存）。`dedupe` 时，同 `kind` 且 cosine ≥ `memory.dedupeThreshold` 的记忆会被合并（保留原内容、提升 importance、更新访问与标签）并返回 `merged`。
+  - 新插入时会与最多 3 条最相似的现有记忆建立 `similar` 链接（cosine ≥ `memory.linkThreshold`）。
+- `getMemory(id)`、`updateMemory(id, { content?, importance?, kind?, tags? })`（内容变化时先写 fallback 向量并异步刷新 embedder）、`deleteMemory(id)`（硬删除并清理链接/FTS）。
+- `listMemories({ limit = 50, offset = 0, kind = null, includeSuperseded = false })`，按更新时间倒序。
+- `async searchMemories(query, { k = 6, kind = null, includeSuperseded = false }) → Array<memory & { score, lexicalScore, vectorScore }>`
+  - 相关度 `relevance = 0.55 * vector + 0.45 * lexical`（vector 为 cosine 归一到 0..1；lexical 综合子串、词前缀、CJK 二元组与 FTS5 bm25 信号）。
+  - 最终分 `0.65 * relevance + 0.15 * importance + 0.12 * recency + 0.08 * usage`，其中 `recency = 0.5 ** (ageDays / halfLifeDays)`、`usage = min(1, accessCount / 5)`。
+  - 空查询返回按 importance/recency 排序的条目；搜索本身不修改访问计数。
+- `supersedeMemory(oldId, newId)`（旧条目置 `supersededBy`，默认不参与检索）、`recordMemoryAccess(ids)`、`memoryStats() → { total, byKind, profileEntries }`。
+- `linkMemories(fromId, toId, relation = 'similar', weight = 1)`；`getLinkedMemories(id, { depth = 1, limit = 10 })`（附加 `linkRelation`、`linkWeight`）。
+- Memory 对象：`{ id, content, kind, importance, source, tags, sessionId, createdAt, updatedAt, lastAccessedAt, accessCount, supersededBy }`，时间为 ISO-8601 UTC 字符串。
+- `audit(entry)` / `listAudit({ limit = 100, sessionId = null })`：追加式 `{ sessionId, type, data, createdAt }`。注意：`data` 为明文，可能包含完整工具参数与用户消息。
+- `exportData() → { exportedAt, sessions, messages, memories, profile, links }`；`close()`。
+
+**画像（core memory）**
+- `listProfile() → [{ key, value, importance, updatedAt }]`；`setProfile(key, value, { importance = 0.7 })`（空值等价删除）；`deleteProfile(key)`；`getProfileText(limitChars = 4000)`（按 importance 排序的 `key: value` 行）。
+
+### 3.2 嵌入（`src/memory/embeddings.js`）
+
+- `createEmbedder(config.embedding, { fetchImpl = fetch, env = process.env }) → { id, dims, embed(texts) }`。
+- `provider: 'hashed'`（默认，离线）：把 ASCII 词与 CJK 单字/二元组特征哈希到 `dims`（默认 384）维并 L2 归一；空文本得到零向量。
+- `provider: 'openai-compatible'`：`POST {baseUrl}/embeddings`，Bearer 可选，解析 `data[].embedding`；Ollama 对应 `http://127.0.0.1:11434/v1/embeddings`。凭据每次调用解析并在错误中脱敏。
+- 导出 `cosine(a, b)`。
+
+### 3.3 记忆认知（`src/memory/consolidation.js`）
+
+- `async extractMemories({ complete, memory, sessionId, userText, assistantText, existingProfile = [], config }) → { memories, profile, errors }`。`complete(prompt, { system })` 返回字符串；提示模型输出严格 JSON（新增记忆、画像键值、可选被替代的旧记忆），解析时容忍代码围栏和杂讯；通过 `memory.addMemory({..., source:'reflection'})` / `memory.setProfile` 保存。永不抛出，错误收集到 `errors`。`memory` 对象可以额外提供 `listMemories()`、`supersedeMemory()` 等方法用于去重/替代。
+- `async summarizeMessages({ complete, messages, previousSummary = '', config }) → string`：把较早对话压缩为受长度限制的摘要，保留用户事实、决定、待办；失败返回 `previousSummary`。
+
+## 4. 模型提供商（`src/providers/*`）
+
+```js
+import { createProvider, ProviderError, resolveApiKey } from '../providers/index.js';
+const provider = createProvider('ollama', { type:'openai-compatible', baseUrl, model, apiKey, timeoutMs }, { fetchImpl = fetch, env = process.env });
+// provider: { name, type, model, baseUrl, supportsTools: true, chatStream(req, { signal }?) }
+```
+
+内部消息：`{ role: 'system'|'user'|'assistant'|'tool', content, toolCalls?: [{ id, name, arguments /* JSON string */ }], toolCallId?, name? }`。工具定义：`{ name, description, parameters }`。
+
+`chatStream({ messages, tools = [], maxTokens = 2048, temperature = 0.4 }, { signal } = {})` 是**异步生成器**，产出：
+- `{ type: 'text-delta', text }`
+- `{ type: 'reasoning-delta', text }`（可选）
+- `{ type: 'tool-call', id, name, arguments }`（完整工具调用，每个一次，在 `done` 前；支持并行多个）
+- `{ type: 'usage', inputTokens, outputTokens }`
+- `{ type: 'done', finishReason }`（`stop | tool_calls | length | …`）
+
+出错时抛出 `ProviderError`（字段 `message`、可选 `status`、`retryable`、`provider`、`code`），不产出 `error` 事件。
+
+- **OpenAI 兼容**（`type: 'openai-compatible'`，别名 `openai/ollama/deepseek/openrouter/lmstudio`）：`POST {baseUrl}/chat/completions`，`stream:true` 且默认 `stream_options:{include_usage:true}`（`streamUsage:false` 可关）；SSE 跨任意 chunk 边界解析 `delta.content`、`delta.reasoning_content|reasoning`、`delta.tool_calls`（按 index 聚合），并支持非流式 JSON 回退。
+- **Anthropic**（`type: 'anthropic'`）：`POST {baseUrl}/v1/messages`，`x-api-key`、`anthropic-version: 2023-06-01`；系统消息提升为顶层 `system`；assistant 工具调用映射为 `tool_use`、工具结果合并为 user `tool_result`；解析 `message_start/content_block_start/content_block_delta/message_delta/message_stop`；`stop_reason` 映射为 `end_turn|stop_sequence|pause_turn → stop`、`tool_use → tool_calls`、`max_tokens → length`。
+- 重试：HTTP 429/500/502/503/529 与网络错误在**尚未产生任何输出**时最多重试 2 次；`Retry-After` 有界（≤ 5s）；超时由 `timeoutMs`（默认 180000）与调用方 `signal` 组合。流内 `error` 事件直接抛出，不重试。错误正文截断且不含 API Key。
+- `resolveApiKey(value, env)` 解析 `env:VAR` 或字面量（provider 配置经 `getProviderConfig` 时已展开 `${VAR}`）。
+
+## 5. 工具系统（`src/tools/*`）
+
+```js
+import { ToolRegistry, createBuiltinTools, RISK_LEVELS } from '../tools/index.js';
+const registry = new ToolRegistry({ config, workspace, memory, onApproval, fetchImpl });
+registry.registerMany(createBuiltinTools({ workspace, memory, config, fetchImpl }));
+await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onApproval });
+```
+
+- 工具定义：`{ name, description, parameters, risk: 'read'|'write'|'exec'|'privacy'|'network', handler: async (args, ctx) => any, source? }`。
+- `ToolRegistry`：`register(tool)`、`registerMany(list)`、`get(name)`、`has(name)`、`names()`、`list()`（含 risk/source）、`schemas()`（LLM 可见，仅 name/description/parameters）、`async execute(name, args = {}, ctx = {}) → { ok, output, error?, meta? }`。
+- **审批顺序**（`_checkApproval`，失败即拒绝，`meta.risk` 记录风险级）：
+  1. `tools.deny` 命中名字 → 拒绝。
+  2. `risk === 'read'` → 自动放行。
+  3. `tools.allow` 命中名字 → 放行（包括 `privacy`；这是显式用户授权）。
+  4. `tools.approval === 'allow'` → 放行；`=== 'deny'` → 拒绝。
+  5. `approval === 'ask'`（默认）→ 调用 `ctx.onApproval || this.onApproval({ tool, args, risk })`；无处理器、抛错或返回假值即拒绝；返回对象时 `decision/allow/approved` 为 `false|'deny'|'denied'|'reject'` 也视为拒绝。Web 端 180 秒超时自动拒绝。
+  - 风险级：`read < write < exec < privacy < network`。`privacy` 专用于可能读取密码、令牌、验证码的 `clipboard_read`。
+  - `tools.allowOutsideWorkspace` 只放宽路径限制，不是审批开关。
+- 校验与执行：未知工具、非对象参数、缺少必填键或基础类型不符 → `{ ok:false, error }`（不运行 handler）。超时 `tools.timeoutMs`（默认 30000）与调用方 `signal` 组合；异常转 `{ ok:false, error }`；handler 返回字符串则原样，否则 JSON 序列化（`undefined → ''`）；超过 `tools.maxOutputChars` 截断并附 `\n…[truncated N chars]`；`meta = { durationMs, risk, truncated? }`。
+- 内置工具（共 15 个；路径默认限制在工作区，Windows 拒绝含冒号/ADS 的路径组件）：
+
+| 名称 | 风险 | 参数 | 行为摘要 |
+|---|---|---|---|
+| `fs_read` | read | `{ path, start_line?, end_line? }` | 带行号 `N\| 内容`；1-based，默认 1–400，上限 800 行；最多读取 128KB（超出提示） |
+| `fs_write` | write | `{ path, content }` | 自动创建父目录，覆盖写入 UTF-8，返回 `{ok,path,bytes}` |
+| `fs_list` | read | `{ path?='.', depth?=2 }` | 确定性排序；depth 1–4；跳过 `node_modules`、`.git` 等 |
+| `fs_search` | read | `{ query, path?='.', regex?=false, max_results?=30 }` | 递归文本搜索，输出 `路径:行号: 内容`；跳过二进制、>1MB 文件与被忽略目录；无效正则报错 |
+| `shell_exec` | exec | `{ command, cwd?, timeout_ms? }` | Windows `powershell.exe -NoLogo -NoProfile -NonInteractive -Command`，macOS/Linux `/bin/sh -lc`；cwd 限于工作区；超时/取消终止进程树（Windows `taskkill /T /F`，POSIX 进程组） |
+| `http_fetch` | network | `{ url, method?='GET', headers?, body?, timeout_ms? }` | 只允许 http(s)；返回状态、content-type 与截断正文（约 20k 字符）；默认 15s |
+| `time_now` | read | `{ timezone? }` | 本地时间 + UTC + 星期（Intl 时区可选） |
+| `clipboard_read` | privacy | `{}` | Windows `Get-Clipboard -Raw`、macOS `pbpaste`、Linux `wl-paste`/`xclip` |
+| `clipboard_write` | write | `{ text }` | 通过 UTF-8 临时文件+环境变量传给 PowerShell `Set-Clipboard`（避免命令注入/编码问题）；macOS `pbcopy`；Linux `wl-copy`/`xclip` |
+| `memory_search` | read | `{ query, k? }` | `memory.searchMemories(query, { k: k ?? 5 })`，格式化输出 |
+| `memory_remember` | write | `{ content, kind?, importance? }` | `memory.addMemory({..., source:'agent'})` |
+| `memory_forget` | write | `{ id }` | `memory.deleteMemory(id)` |
+| `profile_set` | write | `{ key, value, importance? }` | 更新 core profile |
+| `profile_get` | read | `{}` | 列出 profile |
+| `ingest_path` | write | `{ path, max_files? }` | 只递归索引文本类文件（≤512KB，跳过隐藏/`node_modules`/`.git`），约 1200 字符分块、150 overlap，`kind:'document', source:'ingest', importance:0.35, dedupe:true`；默认最多 200 个文件、300 个块；响应取消信号 |
+
+- 任何剪贴板/写文件等操作都不把不可信文本拼接进 shell 命令行（用 `execFile`/`spawn` 参数或环境变量）。`shell_exec` 本身就是经用户批准后执行命令的能力。
+
+## 6. MCP 桥（`src/mcp/client.js`）
+
+零依赖 MCP **stdio** 客户端（JSON-RPC 2.0，换行分隔 JSON）。
+
+```js
+import { McpClient, McpManager } from '../mcp/client.js';
+const client = new McpClient({ name, command, args = [], env = {}, cwd, timeoutMs = 30000 });
+await client.connect();                  // spawn + initialize + notifications/initialized
+const tools = await client.listTools();  // [{ name, description, inputSchema }]
+const result = await client.callTool('tool', { a: 1 }); // { content, isError, text, ... }
+await client.close();
+```
+
+- `initialize` 发送 `{ protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'spa', version: '0.1.0' } }`，容忍服务端协商其他版本；`tools/list` 支持 `nextCursor` 分页并有上限；回应服务端 `ping`，忽略通知，对未知服务端请求返回 JSON-RPC error；请求超时、子进程退出即拒绝；防泄漏子进程。Windows 的 `.cmd`/`.bat` 通过 `shell:true` 或解析路径启动，`windowsHide:true`。子进程环境 = `process.env` 合并 `env`（**会继承宿主环境变量，包括其中可能存在的凭据**）。stdout 单行缓冲上限 4MiB；stderr 尾部保留用于诊断，错误信息中只输出脱敏、截断后的片段。
+- `callTool` 返回原始字段并附加 `text`：拼接 `type:'text'` 内容；图片转为 `[image: mimeType, N base64 chars]`；资源转 JSON。`isError` 默认 `false`。
+- `McpManager({ servers = config.mcp.servers, timeoutMs })`：`connectAll()` 对每个服务隔离失败并记录 `errors`（普通对象 name→脱敏后的短消息）；`servers` 为 name→client；`getToolDefs()` 生成 `{ name: 'mcp__<server>__<tool>', description, parameters: inputSchema || {type:'object',properties:{}}, risk:'network', source:'mcp' }`（名称规范到 `[A-Za-z0-9_-]`，≤64 字符）；`attach(registry)` 注册工具（默认跳过重名，`{override:true}` 可覆盖）并包装执行——handler 成功返回文本，`isError` 或传输失败抛错，最终由 `ToolRegistry.execute` 归一为 `{ok, output, error}`；`closeAll()`。
+
+## 7. HTTP API / SSE（`src/server/index.js`）
+
+`startServer({ home?, config?, memory?, mcpManager?, port = config.server.port, host = config.server.host, silent = false, approvalTimeoutMs = 180000 }) → { url, port, server, close() }`。测试可注入 `memory` / `mcpManager`。默认绑定 `127.0.0.1`。静态资源来自 `src/web/`（`/` 提供 `index.html`）。
+
+**传输与来源校验（细节见 SECURITY.md）**
+- 仅接受 `Host` 为 `127.0.0.1`、`localhost`、`[::1]`（或显式非回环绑定地址）加端口的请求；否则 403。
+- 带 `Origin` 时必须为 `http://`、无 userinfo/path/query/hash、主机为回环地址，且与 `Host` 的 host:port 完全一致；`Origin: null`、https、跨端口一律 403。
+- 带 `Sec-Fetch-Site` 且值为 `cross-site` 时 403。
+- 非只读的 `/api/*` 请求（POST/PUT/PATCH/DELETE）必须有 `Content-Type: application/json`，否则 415；畸形 URL 编码返回 400；未预期异常返回泛化的 500。**没有认证 token**：任何本机进程都可访问 API（包括审批），这是已知限制。
+
+- `GET /healthz` → `{ ok:true, app:'spa', version }`
+- `GET /api/state` → `{ app, version, workspace, provider:{name,model,type,baseUrl,error?}, providers:[{name,model,type,active,ready}], tools:[{name,risk,source}], memory:{total,byKind,profileEntries}, profile:[...], mcp:{servers,errors}, ui:{hotkey,desktop:false} }`
+- `GET /api/sessions`（最多 100 条）→ `{sessions}`；`POST /api/sessions {title?}` → `{session}`；`GET /api/sessions/:id` → `{session, messages, summary}`；`PATCH /api/sessions/:id {title}`；`DELETE /api/sessions/:id` → `{ok:true}`。
+- `POST /api/chat {sessionId?, message, provider?}` → `text/event-stream`，每条 `data: <json>\n\n`：
+  - `run_start {runId, sessionId, provider}`；`session {session}`（新建会话时）；`memory_context {memories:[{id,kind,content,score}]}`
+  - `step_start {step}`；`text_delta {delta}`；`reasoning_delta {delta}`；`step_end {step}`
+  - `tool_call {id, name, arguments}`（arguments 为原始 JSON 字符串）
+  - `approval_request {approvalId, tool, args, risk}` — 客户端 `POST /api/approvals/:id {decision:'approve'|'deny', runId?}`；默认约 180 秒无响应自动拒绝；仅当请求体显式携带 `runId` 时校验归属。
+  - `tool_result {id, name, ok, output?, error?, durationMs?}`
+  - `usage {inputTokens, outputTokens, totalTokens}`；`memory_saved {memories:[...], profile:[...]}`；`compaction {summary}`（可选）
+  - `done {sessionId, answer, usage}`；`cancelled {runId}`；`error {message, code?}`。
+  - 流在 `done` / `cancelled` / `error` 后结束。
+- `POST /api/cancel {runId}` → `{ok:true}`；未知 runId 返回 `{ok:false}`。
+- `POST /api/approvals/:id {decision}` → `{ok:true}`；未知/过期 404；`decision` 也接受 `approved|denied|true|false`。
+- `GET /api/memories?q=&limit=&kind=` → `{memories}`（有 `q` 走搜索，否则列表）；`POST /api/memories {content, kind?, importance?}` → `{id, action, memory}`；`DELETE /api/memories/:id` → `{ok:true}`。
+- `GET /api/profile` → `{profile}`；`PUT /api/profile {key, value, importance?}` → `{entry}`；`DELETE /api/profile/:key` → `{ok:true}`。
+- `GET /api/tools` → `{tools}`；`GET /api/audit?limit=&sessionId=` → `{entries}`（limit 上限 500）。
+
+## 8. Web UI（`src/web/*`）
+
+纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
+- 布局：窄侧栏（新建会话、会话搜索与列表、记忆、工具/设置）、主聊天区、输入框；桌面模式有可拖拽顶栏（`-webkit-app-region: drag`，按钮 `no-drag`）、隐藏与图钉按钮；浏览器模式自适应。
+- 聊天：逐步读取 `fetch` 流并解析 SSE；渲染安全 Markdown（先转义 HTML，支持代码块、行内代码、粗斜体、标题、列表、http/https 链接）、可折叠 reasoning、工具调用卡片、审批卡片（批准/拒绝）、记忆引用 chips、usage、停止按钮；处理错误与重试。
+- 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示）。不提供配置编辑。
+- 所有写请求（含 DELETE）都发送 `Content-Type: application/json`，满足服务端来源校验。模型输出不可信：不使用未转义的 `innerHTML`。
+
+## 9. 桌面壳（`desktop/main.cjs`、`desktop/preload.cjs`）
+
+- Electron 主进程（CJS，入口由根 `package.json` 的 `desktop` 脚本启动）：单实例锁；动态 `import('../src/server/index.js')` 并 `startServer({ home: cfgHome, host:'127.0.0.1', port:0, silent:true })`；`SPA_HOME` 正确传给 `resolveHome(process.env)`。
+- 无边框 `BrowserWindow`（来自 `config.ui` 的尺寸，最小约 420×560，`show:false`、`skipTaskbar:true`、`alwaysOnTop`、`backgroundColor:'#0b0f14'`、`contextIsolation:true`、`nodeIntegration:false`、`sandbox:true`、preload）；加载 `${url}/?desktop=1`。`setWindowOpenHandler` 只允许 http(s) 外链交给系统浏览器，其余拒绝；`will-navigate` 仅允许本地 URL。
+- 系统集成：`globalShortcut` 注册热键（默认 `CommandOrControl+Shift+Space`）切换显示/隐藏；托盘图标（`desktop/assets/`）与菜单（显示/隐藏、新会话提示、退出）；失焦隐藏（`hideOnBlur` 且未置顶/图钉时）；`ipcMain.handle('spa:get-info') → { version, platform, hotkey, alwaysOnTop }`；`spa:hide`、`spa:toggle-pin`、`spa:quit`（HTTP 客户端用 `POST /api/sessions` 新建会话）。macOS `app.dock?.hide()` 并处理 `activate`；关闭窗口只隐藏，托盘退出才结束服务；退出时清理热键、托盘、服务器。
+- `preload.cjs` 通过 `contextBridge.exposeInMainWorld('spaDesktop', { isDesktop:true, platform, hide(), togglePin(), quit(), getInfo() })` 暴露最小 API。
+- `SPA_SMOKE=1` 时在 `did-finish-load` 后输出 `SPA_DESKTOP_READY <url>`，短暂延迟后以退出码 0 干净退出；`scripts/ui-smoke.cjs` 在此基础上驱动真实窗口完成「发送 → 审批 → 写文件 → 最终回答」检查。启动 Electron 时须确保未继承 `ELECTRON_RUN_AS_NODE=1`。
+
+## 10. Agent 主循环（`src/core/agent.js`）
+
+- 构造：`new Agent({ memory, provider, registry?, config, workspace?, agentName?, onApproval?, logger? })`。
+- `await agent.run({ sessionId, input, signal?, onEvent?, onApproval?, noExtract?, noCompact? }) → { sessionId, answer, usage, steps, finishReason?, provider }`。取消/错误通过抛出 `AgentAbortError` / `AgentError`（`code` 如 `MAX_STEPS`、`EMPTY_INPUT`）表达。
+- 流程：加载历史与摘要 → 检索长期记忆并注入 → 拼装系统提示（数据区以定界标签包裹并转义）→ 调 provider 流式输出 → 若 `tool-call` 则执行工具（审批、超时、截断、审计）并把结果作为 `tool` 消息回灌 → 循环直到最终文本、步数上限（默认 24）、取消或错误。
+- Agent 自身发出的事件：`memory_context, step_start, text_delta, reasoning_delta, tool_call, tool_result, step_end, usage, memory_saved, compaction`；`run_start, done, cancelled, error` 由调用方（server/CLI）发出。取消通过 `AbortSignal` 驱动 provider 与工具；生成中的文本在取消时仍会尽量持久化并由调用方发出 `cancelled`。
+- 上下文压缩：消息总字符超过 `context.maxChars` 时调用 `summarizeMessages` 压缩较早历史为会话摘要并保留最近 `keepRecentMessages` 条；事件 `compaction`。
+- 自动记忆：最终回答产生后，若 `memory.autoExtract !== false` 且未 `noExtract`，在**同一轮内**调用 `extractMemories`（25 秒超时）把 durable 事实/偏好写入长期记忆并更新画像；失败只记日志，不影响回答，`memory_saved` 事件可选。自动抽取期间没有新的 abort 检查。
+- 审计：每次工具调用写 `audit({type:'tool_call', data:{tool,args,risk,ok,durationMs,...}})`，参数为完整解析后的对象；服务端另写 `chat`、`run_error` 审计。
+
+## 11. 验证
+
+- `npm test`：9 个测试文件、117 个用例（config 9、memory 11、memory_extras 10、providers 18、tools 18、mcp 11、agent 15、cli 13、server 12）；Windows 上 POSIX 权限断言跳过 2 项。
+- `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
+- `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
+- `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。
+
+---
+
+实现细节与设计决策（为什么这样分层、风险权衡、仍未解决的问题）见 [ARCHITECTURE.md](ARCHITECTURE.md)；安全审计的 14 项发现与修复状态见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
