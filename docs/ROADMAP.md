@@ -10,6 +10,8 @@
 | 停滞检测 | 连续重复同一工具调用达到 `agent.stallThreshold` 次时中止当前运行、发出 `STALLED` 事件并把任务写为 `stalled` | S8（部分） |
 | 记忆治理 | 新增 `memory.governance.mode`（默认 `proposal`）：自动抽取的记忆进入待确认队列，Web 面板与 CLI（`spa memory pending/approve/reject`）可批准或拒绝；批准时可带 `replaceIds` 替换冲突旧记忆；`auto` 直接写入，`off` 关闭提案 | S14（部分） |
 | 可执行技能库 | `~/.spa/skills/<name>/SKILL.md`（frontmatter + 正文）、`SkillStore`、内置工具 `skill_list` / `skill_load`（渐进披露，按需加载正文）、使用统计（加载/成功/失败次数）、CLI `spa skills ...`（list/show/create/update/remove/import/record），并记录任务成功/失败结果 | S16（部分 / MVP） |
+| 多邮箱只读读取 | `email.accounts` 多账户 IMAP 配置（`imapflow` + `mailparser`，密码支持 `env:VAR` 占位）；4 个只读工具 `email_accounts` / `email_list` / `email_read` / `email_search`（跨账户列出、阅读、搜索，单账户失败隔离）；`/api/email/*` 路由与 Web「邮件」面板（账户增删、连接测试、读信）；只读（不改已读、不发送、不删除），附件只返回元数据；凭据掩码与输出脱敏；邮件文本作为不可信数据 | 增量（未发版） |
+| 自定义系统提示词与 Dock 常驻 | `agent.systemPrompt` 追加自定义提示词（Web 工具面板可编辑/保存/重置/预览，`GET/PUT /api/system-prompt`，上限 20000 字符，始终位于不可覆盖的安全与审批边界之后）；桌面端 `ui.showInDock` 控制 macOS Dock 常驻 | 增量（未发版） |
 
 未包含：从轨迹自动编译候选技能与版本演进（S16 剩余）、`validFrom/validTo/supersededReason` 与 `asOf` 检索（S14 剩余）、外部 Watchdog 进程与 `watchdog_stop` 审计事件（S8 剩余）、只读工具失败反思写入 `insight`（S17 剩余）。
 
@@ -52,12 +54,12 @@
 | Agent Core | 单会话同步 Agentic Loop（`context.maxSteps = 24`）、流式文本/思考/工具调用、顺序工具执行、滚动对话摘要压缩（`context.maxChars = 48000`）、每轮自动记忆与档案抽取（`memory.autoExtract`）、任务核验/自动修复/停滞检测、取消运行中任务 |
 | 模型层 | `openai-compatible`（Ollama / OpenAI / DeepSeek / OpenRouter / LM Studio / 任意兼容端点）与 `anthropic` 两类 Provider；SSE 解析、分片工具调用拼接、429/5xx 有限重试、token 统计、错误脱敏 |
 | 记忆子系统 | SQLite WAL 单库 `spa.db`；`hashed` 离线 384 维特征向量与可选 OpenAI 兼容 `/embeddings`；FTS5 trigram + 向量混合检索与四因子打分；同 kind 去重、相似自动链接、`supersedeMemory`、用户档案 `profile`、会话消息与摘要、追加式 `audit`、JSON 导出；记忆提案待确认队列与批准/拒绝/冲突替换 |
-| 工具系统 | `ToolRegistry` 参数校验、超时与输出截断、五级风险（`read`/`write`/`exec`/`privacy`/`network`；默认仅 `read` 自动放行，`clipboard_read` 属 `privacy`，显式 `allow` 可放行）与 `ask`/`allow`/`deny` 审批、allow/deny 列表、工作区边界/符号链接逃逸检查/Windows ADS 拒绝；21 个内置工具（文件、Shell、HTTP、剪贴板、时间、记忆/档案与 `profile_patch`、文档导入、技能 `skill_list` / `skill_load`、后台作业 `job_*`）；超时或取消时终止进程树、`ingest_path` 可取消并检查单文件元数据 |
+| 工具系统 | `ToolRegistry` 参数校验、超时与输出截断、五级风险（`read`/`write`/`exec`/`privacy`/`network`；默认仅 `read` 自动放行，`clipboard_read` 属 `privacy`，显式 `allow` 可放行）与 `ask`/`allow`/`deny` 审批、allow/deny 列表、工作区边界/符号链接逃逸检查/Windows ADS 拒绝；21 个内置工具（文件、Shell、HTTP、剪贴板、时间、记忆/档案与 `profile_patch`、文档导入、技能 `skill_list` / `skill_load`、后台作业 `job_*`）与 4 个只读邮件工具（`email_*`）；超时或取消时终止进程树、`ingest_path` 可取消并检查单文件元数据 |
 | MCP 桥接 | 零依赖 stdio JSON-RPC `2024-11-05` 客户端与 `McpManager`；`mcp__<server>__<tool>` 命名、tools/list 分页、ping 响应、失败隔离、Windows 子进程树清理、4MB stdout 上限、stderr/错误摘要截断与脱敏 |
 | 服务与 API | 本地 HTTP/SSE（默认 `127.0.0.1:8765`）、Host 检查、精确同源 `Origin` 校验（拒绝 `Origin: null` 与跨端口 loopback）与变更请求强制 `application/json`（CSRF 防护）、静态文件 `realpath` 边界、未预期错误泛化、180s 审批超时、会话/消息/记忆/档案/工具/审计 API、`/healthz` |
 | 三种入口 | CLI（init/doctor/chat/ask/serve/desktop/memory/profile/sessions/tools/ingest）、纯静态中文 Web UI（SSE 流式渲染、审批卡片、记忆与档案面板）、Electron 无边框悬浮窗（全局热键 + 托盘 + 置顶 + 失焦隐藏） |
 | 安全与隐私 | 记忆/摘要不可信数据定界与转义、CLI 完整参数审批（上限 8000 字符并提示未显示部分）、`ingest` 最小权限、POSIX 目录 `0700`/数据库 `0600`、embedding 密钥按调用解析与错误脱敏、Web UI 所有非 GET 请求统一 JSON Content-Type；独立审计 14 条发现（4 Medium / 8 Low / 2 Info）除 W13-13 为已知限制外均已修复/加固，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
-| 质量验证 | 255 项 hermetic 自动化测试（Windows 253 通过、0 失败、2 项 POSIX 专用权限断言跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+| 质量验证 | 264 项 hermetic 自动化测试（macOS 实测 262 通过、0 失败、2 项平台专用用例跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS 上 Muse / local 端点联调与桌面 Dock 常驻已验证；真实邮件服务器 IMAP 登录未在本仓库测试中覆盖（测试使用替身）；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
 
 已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证，抽取记忆默认进入待确认队列但 `profile` 更新与原始对话仍自动保存（`memory.governance.mode: "auto"` 可跳过提案确认）；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 

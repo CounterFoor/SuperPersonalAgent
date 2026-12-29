@@ -58,7 +58,7 @@ flowchart TB
 
   subgraph Cap["能力层"]
     Reg["ToolRegistry · src/tools/index.js"]
-    Builtin["21 个内置工具 · src/tools/builtin.js + jobs.js"]
+    Builtin["21 个内置工具 + 4 个只读邮件工具 · src/tools/{builtin,jobs,email}.js"]
     MCP["McpClient / McpManager · src/mcp/client.js"]
   end
 
@@ -479,6 +479,12 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 
 `IGNORED_DIRS = {node_modules,.git,.svn,.hg,.next,__pycache__}`。
 
+### 6.4.1 邮件读取（4 个只读工具，`src/tools/email.js` + `src/email/index.js`）
+
+多账户只读 IMAP 引擎：`imapflow` 建连（`secure:true` 默认 993，`rejectUnauthorized` 默认 `true`，可配置 `mailbox`，默认 `INBOX`），`mailparser` 解析正文；只读访问（`BODY.PEEK`，不改变已读状态），不提供发信/删除/移动。`createEmailEngine({ ImapFlowClass, parseImpl, idleTimeoutMs })` 支持注入替身；连接按账户缓存并按空闲超时（默认 60s）断开，`closeAll()` 在服务关闭时调用。`listAllMessages` / `searchAllMessages` 并发读取全部账户，单账户失败只进入 `errors` 而不使整体失败。列表仅取头部与文本片段（单账户 256KB 源上限、摘要 240 字、列表/正文 20k 字截断），附件只输出元数据（数量上限 30）。凭据只经 `resolveAccountSecrets()` 解析（`env:VAR` / `${VAR}` / 字面量），`listAccounts()` 只返回 `configured` / `hasPassword` 等布尔标记，工具输出再做一次密钥字符串替换脱敏；邮件文本作为不可信外部数据，工具返回带 `note`。服务端 `/api/email/*` 路由用同一引擎，`/api/email/test` 连接测试返回 `{ok, message, mailboxes?}`。
+
+依赖约定：除 Electron、E2EE 使用的 `@noble/*` 与这里的 `imapflow` / `mailparser`（`package.json` `dependencies`，仅邮件功能使用）外，其余运行时只使用 Node 内置模块。
+
 ### 6.5 MCP 桥接与失败隔离
 
 `src/mcp/client.js` 实现零依赖 stdio MCP 客户端（JSON-RPC 2.0 + 换行分隔 JSON）：
@@ -494,7 +500,7 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 
 ## 7. 服务端与协议
 
-`startServer(opts)`（`src/server/index.js`）返回 `{ url, port, host, close, config, memory, registry, skills, server }`（P1 起另装配后台作业 `JobManager`、审计/统计相关组件；`close()` 同时清理后台作业与活跃 run）。启动时装配 `MemoryStore` + `embedder` + `ToolRegistry` + 21 内置工具 + `SkillStore`（`config.skills.dir` 或 `<home>/skills`，启动时 best-effort 初始化索引）+ 可选 `McpManager` + `providerCache`；`close()` 中止所有 activeRuns、等待 HTTP 关闭（1500ms 后 `closeAllConnections()`）、关闭 MCP 与 SQLite。除 `config.json` 外，`startServer` 还接受测试/嵌入选项 `port`、`host`、`silent`、`fetchImpl`、`approvalTimeoutMs`、`memory`、`mcpManager`、`skills`（用于注入替身）。
+`startServer(opts)`（`src/server/index.js`）返回 `{ url, port, host, close, config, memory, registry, skills, server }`（P1 起另装配后台作业 `JobManager`、审计/统计相关组件；`close()` 同时清理后台作业与活跃 run）。启动时装配 `MemoryStore` + `embedder` + `ToolRegistry` + 21 内置工具 + 4 个只读邮件工具（`createEmailTools({ config, env })`，失败只记日志不阻断启动）+ `SkillStore`（`config.skills.dir` 或 `<home>/skills`，启动时 best-effort 初始化索引）+ 可选 `McpManager` + `providerCache`；`close()` 中止所有 activeRuns、等待 HTTP 关闭（1500ms 后 `closeAllConnections()`）、关闭 MCP、邮件引擎连接（`closeAll()`）与 SQLite。除 `config.json` 外，`startServer` 还接受测试/嵌入选项 `port`、`host`、`silent`、`fetchImpl`、`approvalTimeoutMs`、`memory`、`mcpManager`、`skills`（用于注入替身）。
 
 ### 7.1 REST 端点表
 
@@ -679,6 +685,8 @@ stateDiagram-v2
 | `tests/p1_mobile_app.test.js` | 以最新实测为准 | `mobile/` uni-app 应用相关断言 |
 | `tests/p1_relay.test.js` | 以最新实测为准 | `src/relay/server.js` 中转：房间/角色配对、只转发密文、限速、TLS 要求、`/m` 静态 |
 | `tests/server.test.js` | 12 | health/state/tools/sessions CRUD/静态 UI、完整工具调用 SSE 审批流、只读免审批与拒绝写盘、cancel、memory/profile CRUD 与校验、自动抽取、provider 错误转 SSE `error`、严格 Origin（null/跨端口/跨站）、JSON Content-Type 强制、非法百分号编码 400、未预期异常泛化 500、`/api/state` MCP 错误脱敏截断 |
+| `tests/email.test.js` | 5 | 邮件引擎（注入假 `ImapFlow` 与解析器）：默认配置/密钥解析与掩码、多账户列表归一化与单账户失败隔离、`getMessage`/`search`/`testAccount`/连接缓存与 `closeAll`、`createEmailTools` 定义与只读执行（含脱敏）、默认导出函数绑定 |
+| `tests/system_prompt.test.js` | 4 | `defaultConfig`/`loadConfig` 暴露 `agent.systemPrompt`；`buildSystemPrompt` 在安全边界后定界追加并转义；`/api/system-prompt` GET/PUT 持久化、状态即时更新与输入校验；Agent 下一轮生效无需重启 |
 | `tests/skills.test.js` | 16 | `SkillStore` 初始化、frontmatter/tag 解析、缺失 frontmatter 回退、list/get/load 计数、create/update/remove、非法名称与路径穿越拒绝、importFrom 文件/目录/名称清洗、usage 持久化与损坏容错、符号链接/junction 逃逸防护、`parseSkillMarkdown` |
 | `tests/features.test.js` | 6 | 记忆提案/批准/冲突替换/拒绝；Agent `fs_write` 任务核验通过；Shell 非零退出码触发自动修复后仍 `TASK_UNVERIFIED`；重复工具调用停滞检测 `STALLED` + `task_stalled`；系统提示列出技能、`skill_load` 注入正文与使用计数；服务端提案列表/批准/拒绝路由与 404 |
 
@@ -793,6 +801,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 19 个测试文件（共 255 个用例，Windows 上 253 通过、2 项 POSIX 权限断言跳过）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 21 个测试文件（共 264 个用例；macOS 实测 262 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

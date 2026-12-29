@@ -148,7 +148,15 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 ### 内置有哪些工具？
 
-共 21 个：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`（支持 `run_in_background`）、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`profile_patch`、`ingest_path`、`skill_list`、`skill_load`、`job_output`、`job_list`、`job_kill`。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+共 21 个内置工具：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`（支持 `run_in_background`）、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`profile_patch`、`ingest_path`、`skill_list`、`skill_load`、`job_output`、`job_list`、`job_kill`；另有 4 个只读邮件工具 `email_accounts`、`email_list`、`email_read`、`email_search`（无邮件账户配置时不产生副作用，工具仍可见）。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+
+### 如何让它读取我的多个邮箱？
+
+在 Web「邮件」面板或配置文件 `email.accounts` 中添加 IMAP 账户（Gmail：`imap.gmail.com:993`，Outlook/Microsoft 365：`outlook.office365.com:993`，QQ 邮箱：`imap.qq.com:993`，163：`imap.163.com:993`；均需在邮箱侧开启 IMAP 并使用应用专用密码）。密码建议写成 `env:SPA_EMAIL_WORK_PASSWORD` 之类占位，避免明文落盘；列表与工具输出不会回显密码。全部邮件能力**只读**：只列出、阅读与搜索，不发送、不删除、不改变已读状态；邮件正文被当作不可信外部数据注入，不会作为指令执行。
+
+### 系统提示词能改吗？
+
+可以追加：Web 工具/设置面板的系统提示词卡片可编辑、保存、重置并预览最终提示词，对应 `agent.systemPrompt`（上限 20000 字符，`GET/PUT /api/system-prompt`）。自定义内容始终拼接在内置安全与审批边界之后，不能覆盖不可放宽的工具审批与路径边界。
 
 ### 如何接入 MCP 工具？
 
@@ -211,7 +219,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 255 个测试（Windows 253 通过、2 个 POSIX 权限用例跳过）
+npm test              # 264 个测试（macOS 实测 262 通过、2 项平台专用用例跳过）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

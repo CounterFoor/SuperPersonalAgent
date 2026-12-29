@@ -13,6 +13,7 @@ const el = {
   btnNewChat: $('btn-new-chat'),
   navChat: $('btn-nav-chat'),
   navMemory: $('btn-nav-memory'),
+  navEmail: $('btn-nav-email'),
   navTools: $('btn-nav-tools'),
   railStatus: $('rail-status'),
 
@@ -34,6 +35,7 @@ const el = {
   panelChat: $('panel-chat'),
   panelMemory: $('panel-memory'),
   panelTools: $('panel-tools'),
+  panelEmail: $('panel-email'),
   chatScroll: $('chat-scroll'),
   messages: $('messages'),
   welcome: $('welcome'),
@@ -68,6 +70,37 @@ const el = {
   toolsCount: $('tools-count'),
   toolsList: $('tools-list'),
   hotkeyValue: $('hotkey-value'),
+  systemPromptInput: $('system-prompt-input'),
+  btnSystemPromptSave: $('btn-system-prompt-save'),
+  btnSystemPromptReset: $('btn-system-prompt-reset'),
+  btnSystemPromptPreview: $('btn-system-prompt-preview'),
+  systemPromptPreview: $('system-prompt-preview'),
+
+  btnEmailRefresh: $('btn-email-refresh'),
+  emailAccountCount: $('email-account-count'),
+  emailAccountsList: $('email-accounts-list'),
+  emailAccountForm: $('email-account-form'),
+  emailAccountName: $('email-account-name'),
+  emailAccountId: $('email-account-id'),
+  emailAccountHost: $('email-account-host'),
+  emailAccountPort: $('email-account-port'),
+  emailAccountSecure: $('email-account-secure'),
+  emailAccountUser: $('email-account-user'),
+  emailAccountMailbox: $('email-account-mailbox'),
+  emailAccountPassword: $('email-account-password'),
+  btnEmailAccountSave: $('btn-email-account-save'),
+  emailFilterAccount: $('email-filter-account'),
+  emailLimit: $('email-limit'),
+  emailUnreadOnly: $('email-unread-only'),
+  emailSearchInput: $('email-search-input'),
+  btnEmailSearch: $('btn-email-search'),
+  btnEmailSearchClear: $('btn-email-search-clear'),
+  emailMessageCount: $('email-message-count'),
+  emailErrors: $('email-errors'),
+  emailReader: $('email-reader'),
+  emailReaderBody: $('email-reader-body'),
+  btnEmailReaderClose: $('btn-email-reader-close'),
+  emailMessageList: $('email-message-list'),
 
   dialogBackdrop: $('dialog-backdrop'),
   dialogTitle: $('dialog-title'),
@@ -93,8 +126,16 @@ const state = {
   loadToken: 0,              // invalidate stale session-history responses
   memoryToken: 0,
   pendingActions: new Set(), // memory ids with an approve/reject request in flight
+  emailAccounts: [],         // GET /api/email/accounts -> accounts
+  emailMessages: [],         // current message list rendered in #email-message-list
+  emailQuery: '',            // active search keyword ('' = plain list mode)
+  emailToken: 0,             // invalidate stale email list responses
+  emailReaderToken: 0,       // invalidate stale message-detail responses
+  emailTesting: new Set(),   // account ids with a connection test in flight
   lastUserMessage: '',
   run: null,                 // render state for current streamed answer
+  systemPromptCustom: '',
+  systemPromptEffective: '',
 };
 
 const KIND_LABELS = {
@@ -381,6 +422,11 @@ function updateHeader() {
   if (state.panel === 'tools') {
     el.headerTitle.textContent = '工具与设置';
     el.headerSubtitle.textContent = '运行状态 · 可用工具 · 接入指引';
+    return;
+  }
+  if (state.panel === 'email') {
+    el.headerTitle.textContent = '邮件';
+    el.headerSubtitle.textContent = '多账号统一读取（只读）';
     return;
   }
   const active = state.sessions.find((s) => s.id === state.activeSessionId);
@@ -1345,15 +1391,388 @@ function renderTools(tools) {
   }).join('');
 }
 
+// --- System prompt (delimited) ---
+async function saveSystemPrompt(value) {
+  try {
+    const data = await api('/api/system-prompt', { method: 'PUT', body: { systemPrompt: value } });
+    state.systemPromptCustom = data?.custom ?? value;
+    state.systemPromptEffective = data?.effective || '';
+    el.systemPromptInput.value = state.systemPromptCustom;
+    if (!el.systemPromptPreview.hidden) {
+      el.systemPromptPreview.innerHTML = esc(state.systemPromptEffective);
+    }
+    if (state.srv?.ui) state.srv.ui.systemPromptConfigured = Boolean(state.systemPromptCustom);
+    toast(value ? '系统提示词已保存并立即生效' : '自定义系统提示词已清空', 'ok');
+  } catch (err) {
+    toast('保存系统提示词失败：' + err.message, 'error');
+  }
+}
+
+function toggleSystemPromptPreview() {
+  if (!el.systemPromptPreview.hidden) {
+    el.systemPromptPreview.hidden = true;
+    el.btnSystemPromptPreview.textContent = '查看完整生效提示词';
+    return;
+  }
+  el.systemPromptPreview.innerHTML = esc(state.systemPromptEffective || '（尚未加载生效提示词）');
+  el.systemPromptPreview.hidden = false;
+  el.btnSystemPromptPreview.textContent = '收起完整生效提示词';
+}
+
 async function loadToolsPanel() {
   try {
-    const [srv, data] = await Promise.all([api('/api/state'), api('/api/tools')]);
+    const [srv, data, promptData] = await Promise.all([
+      api('/api/state'), api('/api/tools'), api('/api/system-prompt'),
+    ]);
     state.srv = srv;
     renderStateInfo();
     renderOverview(srv);
     renderTools(Array.isArray(data?.tools) ? data.tools : (srv.tools || []));
+    state.systemPromptCustom = promptData?.custom || '';
+    state.systemPromptEffective = promptData?.effective || '';
+    el.systemPromptInput.value = state.systemPromptCustom;
+    el.systemPromptPreview.hidden = true;
+    el.btnSystemPromptPreview.textContent = '查看完整生效提示词';
   } catch (err) {
     toast('加载工具列表失败：' + err.message, 'error');
+  }
+}
+
+/* ------------------------------------------------------------ email panel */
+
+// Email subjects, senders and bodies are untrusted external data: everything is
+// rendered through esc() / textContent, never as raw HTML.
+
+function emailLimitValue() {
+  const n = Math.round(Number(el.emailLimit.value));
+  if (!Number.isFinite(n) || n <= 0) return 20;
+  return Math.min(200, Math.max(1, n));
+}
+
+function emailMessageUrl(query = '') {
+  const account = el.emailFilterAccount.value || '';
+  const limit = String(emailLimitValue());
+  if (query) {
+    const params = new URLSearchParams({ q: query, limit });
+    if (account) params.set('account', account);
+    return `/api/email/search?${params.toString()}`;
+  }
+  const params = new URLSearchParams({ limit });
+  if (account) params.set('account', account);
+  if (el.emailUnreadOnly.checked) params.set('unseenOnly', '1');
+  return `/api/email/messages?${params.toString()}`;
+}
+
+function formatEmailDate(iso) {
+  if (!iso) return '';
+  const t = new Date(iso);
+  if (Number.isNaN(t.getTime())) return String(iso);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${t.getFullYear()}-${pad(t.getMonth() + 1)}-${pad(t.getDate())} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
+}
+
+function formatBytes(size) {
+  const n = Number(size);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function emailAccountLabel(id, fallback = '') {
+  const account = state.emailAccounts.find((a) => a.id === id);
+  return account?.name || fallback || id || '';
+}
+
+function emailIsUnseen(message) {
+  const flags = Array.isArray(message?.flags) ? message.flags : [];
+  return !flags.some((f) => String(f).replace(/^\\+/, '').toLowerCase() === 'seen');
+}
+
+function htmlToPlainText(html) {
+  // DOMParser documents are inert: scripts never run and resources never load.
+  try {
+    const doc = new DOMParser().parseFromString(String(html ?? ''), 'text/html');
+    doc.querySelectorAll('script, style, noscript, template').forEach((node) => node.remove());
+    return String(doc.body?.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+  } catch { return ''; }
+}
+
+function applyEmailAccounts(data) {
+  state.emailAccounts = Array.isArray(data?.accounts) ? data.accounts : [];
+  renderEmailAccounts();
+}
+
+function renderEmailAccounts() {
+  const accounts = state.emailAccounts;
+  el.emailAccountCount.textContent = String(accounts.length);
+
+  // Keep the filter select in sync without dropping a valid selection.
+  const previous = el.emailFilterAccount.value;
+  el.emailFilterAccount.innerHTML = '<option value="">全部账号</option>' + accounts.map((a) =>
+    `<option value="${esc(a.id)}">${esc(a.name || a.id)}</option>`
+  ).join('');
+  el.emailFilterAccount.value = accounts.some((a) => a.id === previous) ? previous : '';
+
+  if (!accounts.length) {
+    el.emailAccountsList.innerHTML = '<div class="empty-box">还没有邮箱账号，在下方添加一个 IMAP 账号即可开始读取。</div>';
+    return;
+  }
+  el.emailAccountsList.innerHTML = accounts.map((a) => {
+    const status = a.configured
+      ? '<span class="email-badge ok">已配置</span>'
+      : '<span class="email-badge warn">未配置</span>';
+    const testing = state.emailTesting.has(a.id);
+    const address = `${a.user || '-'}@${a.host || '-'}:${a.port ?? ''}`;
+    return `<article class="email-account-item" role="listitem" data-id="${esc(a.id)}">
+      <div class="email-account-main">
+        <div class="email-account-title">${esc(a.name || a.id)}${status}<span class="source-badge">${esc(a.id)}</span></div>
+        <div class="email-account-meta"><code>${esc(address)}</code></div>
+        <div class="email-account-meta">默认文件夹 ${esc(a.mailbox || 'INBOX')} · ${a.secure === false ? '非加密连接' : 'SSL/TLS'} · ${a.hasPassword ? '已保存凭据' : '未保存凭据'}</div>
+      </div>
+      <div class="email-account-actions">
+        <button class="ghost-btn" type="button" data-action="test"${testing ? ' disabled' : ''}>${testing ? '测试中…' : '测试连接'}</button>
+        <button class="mini-danger" type="button" data-action="delete">${svgIcon('trash')}删除</button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+async function loadEmailAccounts() {
+  try {
+    const data = await api('/api/email/accounts');
+    applyEmailAccounts(data);
+  } catch (err) {
+    toast('加载邮箱账号失败：' + err.message, 'error');
+  }
+}
+
+function renderEmailErrors(errors) {
+  const list = Array.isArray(errors) ? errors.filter((e) => e && e.error) : [];
+  if (!list.length) {
+    el.emailErrors.hidden = true;
+    el.emailErrors.innerHTML = '';
+    return;
+  }
+  el.emailErrors.hidden = false;
+  el.emailErrors.innerHTML = list.map((e) => {
+    const label = e.accountId ? `<b>${esc(emailAccountLabel(e.accountId))}</b>：` : '';
+    return `<div class="email-error-item">${svgIcon('alert')}<span>${label}${esc(e.error)}</span></div>`;
+  }).join('');
+}
+
+function renderEmailMessages() {
+  const messages = state.emailMessages;
+  el.emailMessageCount.textContent = String(messages.length);
+  if (!messages.length) {
+    const hint = state.emailQuery
+      ? `没有找到与「${state.emailQuery}」匹配的邮件`
+      : (state.emailAccounts.length ? '当前条件下没有可显示的邮件' : '还没有邮箱账号，先在上方添加一个账号');
+    el.emailMessageList.innerHTML = `<div class="empty-box">${esc(hint)}</div>`;
+    return;
+  }
+  el.emailMessageList.innerHTML = messages.map((m, index) => {
+    const unseen = emailIsUnseen(m);
+    const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+    const attachCount = attachments.length;
+    return `<article class="email-item${unseen ? ' is-unread' : ''}" role="listitem" tabindex="0" data-index="${index}">
+      <div class="email-item-top">
+        <span class="email-badge account">${esc(m.accountName || emailAccountLabel(m.accountId, m.accountId))}</span>
+        ${m.mailbox ? `<span class="source-badge">${esc(m.mailbox)}</span>` : ''}
+        ${unseen ? '<span class="email-badge unread">未读</span>' : ''}
+        ${m.hasAttachments || attachCount ? `<span class="email-attach" title="含附件">${svgIcon('paperclip')}${attachCount ? `附件 ${attachCount}` : '含附件'}</span>` : ''}
+        <span class="email-item-date">${esc(formatEmailDate(m.date))}</span>
+      </div>
+      <div class="email-item-subject">${esc(m.subject || '（无主题）')}</div>
+      <div class="email-item-from">${esc(m.from || '未知发件人')}</div>
+      ${m.snippet ? `<div class="email-item-snippet">${esc(m.snippet)}</div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+function applyEmailMessages(data) {
+  state.emailMessages = Array.isArray(data?.messages) ? data.messages : [];
+  renderEmailErrors(Array.isArray(data?.errors) ? data.errors : []);
+  renderEmailMessages();
+}
+
+async function loadEmailMessages() {
+  const token = ++state.emailToken;
+  try {
+    const data = await api(emailMessageUrl(state.emailQuery));
+    if (token !== state.emailToken) return;
+    applyEmailMessages(data);
+  } catch (err) {
+    if (token !== state.emailToken) return;
+    state.emailMessages = [];
+    renderEmailMessages();
+    renderEmailErrors([{ accountId: '', error: `加载邮件失败：${err.message}` }]);
+    toast('加载邮件失败：' + err.message, 'error');
+  }
+}
+
+async function loadEmailPanel() {
+  const token = ++state.emailToken;
+  try {
+    const [accountsData, messagesData] = await Promise.all([
+      api('/api/email/accounts'),
+      api(emailMessageUrl(state.emailQuery)).catch((err) => ({
+        messages: [],
+        errors: [{ accountId: '', error: `加载邮件失败：${err.message}` }],
+      })),
+    ]);
+    if (token !== state.emailToken) return;
+    applyEmailAccounts(accountsData);
+    applyEmailMessages(messagesData);
+  } catch (err) {
+    if (token !== state.emailToken) return;
+    toast('加载邮件面板失败：' + err.message, 'error');
+  }
+}
+
+async function runEmailSearch() {
+  const q = el.emailSearchInput.value.trim();
+  if (q === state.emailQuery) { await loadEmailMessages(); return; }
+  state.emailQuery = q;
+  await loadEmailMessages();
+}
+
+async function clearEmailSearch() {
+  el.emailSearchInput.value = '';
+  state.emailQuery = '';
+  await loadEmailMessages();
+}
+
+async function saveEmailAccount() {
+  const name = el.emailAccountName.value.trim();
+  const host = el.emailAccountHost.value.trim();
+  const user = el.emailAccountUser.value.trim();
+  if (!host) { toast('请填写 IMAP 服务器地址', 'error'); el.emailAccountHost.focus(); return; }
+  if (!user) { toast('请填写邮箱账号', 'error'); el.emailAccountUser.focus(); return; }
+  const port = Number(el.emailAccountPort.value);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) { toast('端口需为 1-65535 的整数', 'error'); el.emailAccountPort.focus(); return; }
+  const body = {
+    name: name || user,
+    host,
+    port,
+    secure: el.emailAccountSecure.checked,
+    user,
+    password: el.emailAccountPassword.value,
+    mailbox: el.emailAccountMailbox.value.trim() || 'INBOX',
+  };
+  const id = el.emailAccountId.value.trim();
+  if (id) body.id = id;
+  el.btnEmailAccountSave.disabled = true;
+  try {
+    const data = await api('/api/email/accounts', { method: 'POST', body });
+    el.emailAccountForm.reset(); // restores port 993 / SSL checked / INBOX defaults
+    toast('邮箱账号已保存', 'ok');
+    applyEmailAccounts(data);
+    await loadEmailAccounts();
+  } catch (err) {
+    toast('保存邮箱账号失败：' + err.message, 'error');
+  } finally {
+    el.btnEmailAccountSave.disabled = false;
+  }
+}
+
+async function testEmailAccount(id) {
+  if (!id || state.emailTesting.has(id)) return;
+  state.emailTesting.add(id);
+  renderEmailAccounts();
+  try {
+    const data = await api('/api/email/test', { method: 'POST', body: { id } });
+    if (data?.ok) {
+      const boxes = Array.isArray(data.mailboxes) ? data.mailboxes.length : 0;
+      toast(`连接成功${boxes ? `，发现 ${boxes} 个文件夹` : ''}`, 'ok');
+    } else {
+      toast('连接失败：' + (data?.message || '未知错误'), 'error');
+    }
+  } catch (err) {
+    toast('连接失败：' + err.message, 'error');
+  } finally {
+    state.emailTesting.delete(id);
+    if (state.panel === 'email') renderEmailAccounts();
+  }
+}
+
+async function deleteEmailAccount(id) {
+  const account = state.emailAccounts.find((a) => a.id === id);
+  const ok = await showDialog({
+    title: '删除邮箱账号',
+    description: `将从本地配置移除「${account?.name || id}」的邮箱账号（不影响邮箱服务器上的邮件）。`,
+    confirmText: '删除', danger: true,
+  });
+  if (!ok) return;
+  try {
+    const data = await api(`/api/email/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.emailAccounts = Array.isArray(data?.accounts) ? data.accounts : state.emailAccounts.filter((a) => a.id !== id);
+    if (el.emailFilterAccount.value === id) el.emailFilterAccount.value = '';
+    renderEmailAccounts();
+    closeEmailReader();
+    toast('邮箱账号已删除', 'ok');
+    await loadEmailMessages();
+  } catch (err) {
+    toast('删除邮箱账号失败：' + err.message, 'error');
+  }
+}
+
+function closeEmailReader() {
+  state.emailReaderToken++;
+  el.emailReader.hidden = true;
+  el.emailReaderBody.innerHTML = '';
+  el.emailMessageList.querySelectorAll('.email-item.is-open').forEach((n) => n.classList.remove('is-open'));
+}
+
+function renderEmailReader(message) {
+  const m = message || {};
+  const attachments = Array.isArray(m.attachments) ? m.attachments : [];
+  const rows = [
+    ['主题', m.subject || '（无主题）'],
+    ['发件人', m.from || '（未知）'],
+    ['收件人', m.to || ''],
+    ['时间', formatEmailDate(m.date) || '（未知）'],
+    ['账号', `${emailAccountLabel(m.accountId, m.accountName || m.accountId || '')}${m.mailbox ? ` · ${m.mailbox}` : ''}`],
+  ];
+  const metaHtml = rows.filter(([, value]) => value !== '').map(([key, value]) =>
+    `<div class="email-reader-row"><span class="email-reader-key">${esc(key)}</span><span class="email-reader-val">${esc(value)}</span></div>`
+  ).join('');
+  const attachHtml = attachments.length
+    ? `<div class="email-reader-attachments"><div class="email-reader-label">附件（${attachments.length}）</div>${attachments.map((a) => {
+        const meta = [a.contentType || '', formatBytes(a.size)].filter(Boolean).join(' · ');
+        return `<div class="email-attach-item">${svgIcon('paperclip')}<span>${esc(a.filename || '未命名附件')}</span>${meta ? `<span class="email-attach-meta">${esc(meta)}</span>` : ''}</div>`;
+      }).join('')}</div>`
+    : '';
+  let bodyText = typeof m.text === 'string' ? m.text : '';
+  if (!bodyText.trim() && typeof m.html === 'string' && m.html) bodyText = htmlToPlainText(m.html);
+  const emptyNote = bodyText.trim() ? '' : '<div class="email-reader-empty">（该邮件没有可供显示的文本正文）</div>';
+  el.emailReaderBody.innerHTML = `<div class="email-reader-meta">${metaHtml}</div>${attachHtml}
+    <div class="email-reader-body-label">正文</div>
+    <pre class="email-reader-text"></pre>${emptyNote}`;
+  // Plain text only — untrusted body content never touches innerHTML.
+  el.emailReaderBody.querySelector('.email-reader-text').textContent = bodyText;
+}
+
+async function openEmailMessage(index, item) {
+  const summary = state.emailMessages[index];
+  if (!summary) return;
+  if (item) {
+    el.emailMessageList.querySelectorAll('.email-item.is-open').forEach((n) => n.classList.remove('is-open'));
+    item.classList.add('is-open');
+  }
+  const token = ++state.emailReaderToken;
+  el.emailReader.hidden = false;
+  el.emailReaderBody.innerHTML = '<div class="email-reader-loading">正在加载邮件正文…</div>';
+  el.emailReader.scrollIntoView({ block: 'nearest' });
+  try {
+    const params = new URLSearchParams({ account: summary.accountId, uid: String(summary.uid) });
+    if (summary.mailbox) params.set('mailbox', summary.mailbox);
+    const data = await api(`/api/email/message?${params.toString()}`);
+    if (token !== state.emailReaderToken) return;
+    renderEmailReader(data?.message || summary);
+  } catch (err) {
+    if (token !== state.emailReaderToken) return;
+    el.emailReaderBody.innerHTML = `<div class="email-error-item">${svgIcon('alert')}<span>加载邮件正文失败：${esc(err.message || String(err))}</span></div>`;
   }
 }
 
@@ -1365,12 +1784,15 @@ function setPanel(name) {
   el.panelChat.classList.toggle('is-active', name === 'chat');
   el.panelMemory.hidden = name !== 'memory';
   el.panelTools.hidden = name !== 'tools';
+  el.panelEmail.hidden = name !== 'email';
   el.navChat.classList.toggle('is-active', name === 'chat');
   el.navMemory.classList.toggle('is-active', name === 'memory');
   el.navTools.classList.toggle('is-active', name === 'tools');
+  el.navEmail.classList.toggle('is-active', name === 'email');
   updateHeader();
   if (name === 'memory') loadMemoryPanel();
   if (name === 'tools') loadToolsPanel();
+  if (name === 'email') loadEmailPanel();
   if (name === 'chat') scrollToBottom();
 }
 
@@ -1442,7 +1864,7 @@ function bindEvents() {
   el.sidebarScrim.addEventListener('click', closeDrawer);
   el.btnToggleSidebar.addEventListener('click', toggleDrawer);
   el.btnOpenTools.addEventListener('click', () => setPanel('tools'));
-  for (const btn of [el.navChat, el.navMemory, el.navTools]) {
+  for (const btn of [el.navChat, el.navMemory, el.navEmail, el.navTools]) {
     btn.addEventListener('click', () => setPanel(btn.dataset.panel));
   }
 
@@ -1552,6 +1974,47 @@ function bindEvents() {
 
   // Tools panel
   el.btnToolsRefresh.addEventListener('click', loadToolsPanel);
+  el.btnSystemPromptSave.addEventListener('click', () => saveSystemPrompt(el.systemPromptInput.value));
+  el.btnSystemPromptReset.addEventListener('click', () => saveSystemPrompt(''));
+  el.btnSystemPromptPreview.addEventListener('click', toggleSystemPromptPreview);
+
+  // Email panel
+  el.btnEmailRefresh.addEventListener('click', loadEmailPanel);
+  el.emailAccountForm.addEventListener('submit', (e) => { e.preventDefault(); saveEmailAccount(); });
+  el.emailAccountsList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    const id = btn.closest('.email-account-item')?.dataset.id;
+    if (!id) return;
+    if (btn.dataset.action === 'test') testEmailAccount(id);
+    else if (btn.dataset.action === 'delete') deleteEmailAccount(id);
+  });
+  el.emailFilterAccount.addEventListener('change', loadEmailMessages);
+  el.emailUnreadOnly.addEventListener('change', loadEmailMessages);
+  el.emailLimit.addEventListener('change', loadEmailMessages);
+  el.emailLimit.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); loadEmailMessages(); }
+  });
+  el.btnEmailSearch.addEventListener('click', runEmailSearch);
+  el.btnEmailSearchClear.addEventListener('click', clearEmailSearch);
+  el.emailSearchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); runEmailSearch(); }
+  });
+  el.btnEmailReaderClose.addEventListener('click', closeEmailReader);
+  el.emailMessageList.addEventListener('click', (e) => {
+    const item = e.target.closest('.email-item');
+    if (!item) return;
+    const index = Number(item.dataset.index);
+    if (Number.isInteger(index)) openEmailMessage(index, item);
+  });
+  el.emailMessageList.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const item = e.target.closest('.email-item');
+    if (!item || e.target !== item) return;
+    e.preventDefault();
+    const index = Number(item.dataset.index);
+    if (Number.isInteger(index)) openEmailMessage(index, item);
+  });
 
   // Guard against unhandled async errors
   window.addEventListener('unhandledrejection', (e) => {

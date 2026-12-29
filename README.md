@@ -21,7 +21,8 @@ SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型�
 | **混合长期记忆** | `hashed` 本地特征向量（384 维，离线；也支持 OpenAI 兼容 `/embeddings`）+ SQLite FTS5 全文检索，融合相关性、重要度、时间衰减（半衰期 30 天）与使用频次检索；相似记忆自动去重与关联 |
 | **自动抽取 + 记忆治理** | 每轮结束后由模型提炼值得长期保留的事实/偏好/事件/洞察并更新核心档案（`profile`），可在 Web 面板或 CLI 中查看、新增、删除；默认 `memory.autoExtract = true`，抽取的记忆默认进入「待确认」队列（`memory.governance.mode = "proposal"`），可在 Web 或 `spa memory pending/approve/reject` 中批准、拒绝，冲突候选可替换旧记忆；`mode: "auto"` 才直接写入，`"off"` 关闭抽取 |
 | **任务闭环与自我纠错** | 每次运行追踪任务状态（`completed / unverified / failed / stalled`），写操作、Shell 退出码等证据会在收尾前核验；未通过时按 `maxRepairAttempts` 自动带错误反馈重试，仍失败则明确报 `TASK_UNVERIFIED` 而不是假装完成；连续重复工具调用触发停滞检测（`STALLED`）；CLI `spa task list/show/resume` 可查看并恢复任务，运行 SSE 的 `done` 事件携带 `taskId / task / verification` |
-| **内置工具 + MCP** | 21 个跨平台内置工具（文件读写/搜索、Shell（`shell_exec` 支持 `run_in_background` 后台运行并返回 `jobId`）、HTTP、剪贴板、时间、记忆与档案（含按块批量更新 `profile_patch`）、文档导入、技能 `skill_list` / `skill_load`、后台作业 `job_output` / `job_list` / `job_kill`）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **内置工具 + MCP** | 21 个跨平台内置工具（文件读写/搜索、Shell（`shell_exec` 支持 `run_in_background` 后台运行并返回 `jobId`）、HTTP、剪贴板、时间、记忆与档案（含按块批量更新 `profile_patch`）、文档导入、技能 `skill_list` / `skill_load`、后台作业 `job_output` / `job_list` / `job_kill`）；另有 4 个只读邮件工具（`email_accounts` / `email_list` / `email_read` / `email_search`，多账户 IMAP）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **多邮箱只读 + 可调系统提示词** | `email.accounts` 配置多个 IMAP 账户（`imapflow` + `mailparser`，密码支持 `env:VAR`），只读工具跨账户列出/阅读/搜索邮件，Web「邮件」面板可增删账户、测试连接、读信；`agent.systemPrompt` 追加自定义系统提示词（Web 工具面板可编辑/保存/重置/预览，始终位于不可覆盖的安全与审批边界之后）；桌面端 `ui.showInDock` 控制 macOS Dock 常驻 |
 | **多块 Core 记忆与 Inline & Spill** | `memory.layers.enabled = true` 时系统提示按 `human` / `persona` / `active_task`（及 `general`）分块注入，默认字符上限 `1200 / 1200 / 800 / 800`；上下文预算不足的记忆不完整内联，只保留 ID + 摘要并提示模型用 `memory_search` 续读（Spill）；`memory` 统计随提示注入；`GET /api/memories` 支持 `asOf` 时序过滤与 `cursor` / `nextCursor` 分页以及 `linkedIds` 链式召回；记忆带 `validFrom` / `validTo` / `supersededReason`，抽取可输出 `add / update / invalidate / supersede`，批准时可 `replaceIds` 替换冲突旧记忆 |
 | **确定性策略：Hooks / denyRules / 并行只读** | `tools.hooks` 支持 `preToolUse` / `postToolUse` / `stop`（可 deny / ask / flag），`tools.denyRules` 按规则拒绝工具调用；审批决策写入 `approval_decision` 审计。`context.maxParallelToolCalls = 4` 时，标记为 `parallelSafe` 的只读工具并发执行，写 / exec 调用作为屏障串行，事件按原顺序回放 |
 | **后台作业** | `shell_exec` 传 `run_in_background: true` 返回 `{ jobId, status: "running" }`，用 `job_output` / `job_list` / `job_kill` 读取、列出、终止；默认最多 `16` 个作业、单作业输出上限 `1 MiB`、保留 `1 小时`（`tools.jobs` 可配），`GET /api/jobs` 可查看概览 |
@@ -89,7 +90,7 @@ flowchart TB
   end
 
   subgraph Capability["能力层 · ToolRegistry + Hooks / denyRules / 审批策略"]
-    Builtin["21 个内置工具 · fs / shell / http / clipboard / memory_* / profile_patch / job_* / skill_*"]
+    Builtin["21 个内置工具 + 4 个只读邮件工具 · fs / shell / http / clipboard / memory_* / profile_patch / job_* / skill_* / email_*"]
     MCP["MCP Bridge · stdio JSON-RPC 2024-11-05"]
   end
 
@@ -449,7 +450,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；共 19 个测试文件 255 项（Windows 253 通过、2 项仅 POSIX 权限断言跳过、0 失败）
+npm test                        # node --test --test-concurrency=4；共 21 个测试文件 264 项（macOS 实测 262 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -461,7 +462,7 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1 与远程/移动端的自动化测试已加入：当前共 19 个测试文件 255 项，Windows 253 通过、2 项 POSIX 权限断言跳过、0 失败；H5 构建成功，原生三端与真实公网远程未验证（见上）。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1 与远程/移动端的自动化测试已加入：当前共 21 个测试文件 264 项，macOS 实测 262 通过、2 项平台专用用例跳过、0 失败（Windows 未在本次变更后重跑）；H5 构建成功，原生三端与真实公网远程未验证（见上）。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言，但**未在真实 macOS 机器上验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。

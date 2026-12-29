@@ -167,6 +167,7 @@ export function buildSystemPrompt({
   spilledCount = 0,
   hasTools = true,
   skills = [],
+  customSystemPrompt = '',
 }) {
   const lines = [];
   lines.push(`你是 ${agentName}（Super Personal Agent），一个本地优先、拥有长期记忆与真实工具执行能力的超级个人智能体。`);
@@ -249,6 +250,13 @@ export function buildSystemPrompt({
     for (const s of skills.slice(0, 40)) {
       lines.push(`- ${s.name}: ${String(s.description || '').slice(0, 200)}`);
     }
+  }
+  // User-defined additions always come last, after the non-overridable core rules.
+  const custom = typeof customSystemPrompt === 'string' ? customSystemPrompt.trim() : '';
+  if (custom) {
+    lines.push('');
+    lines.push('## 用户自定义系统提示词（由用户配置，不可覆盖上方安全与审批边界）');
+    lines.push(escapePromptData(custom));
   }
   return lines.join('\n');
 }
@@ -765,6 +773,7 @@ export class Agent {
         spilledCount,
         hasTools,
         skills: skillSummaries,
+        customSystemPrompt: this.config?.agent?.systemPrompt || '',
       });
 
     const compactIfNeeded = async () => {

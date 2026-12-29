@@ -38,5 +38,9 @@
     "@noble/curves": "^2.5.2",
     "@noble/hashes": "^2.5.1",
     "electron": "^45.8.2"
+  },
+  "dependencies": {
+    "imapflow": "^2.15.3",
+    "mailparser": "^3.15.17"
   }
 }

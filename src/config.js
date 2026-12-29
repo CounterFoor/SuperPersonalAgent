@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { defaultEmailConfig } from './email/index.js';
 
 export const APP_NAME = 'SPA';
 export const VERSION = '0.1.0';
@@ -98,7 +99,8 @@ export function defaultConfig() {
       width: 620,
       height: 780,
     },
-    agent: { name: 'SPA', workspace: '' },
+    agent: { name: 'SPA', workspace: '', systemPrompt: '' },
+    email: defaultEmailConfig(),
     remote: {
       enabled: false,
       mode: 'relay',
@@ -194,10 +196,11 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   const config = deepMerge(defaultConfig(), fileConfig);
 
   // Light shape validation — helpful errors instead of cryptic crashes later.
-  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote']) {
+  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote', 'email']) {
     if (!isPlainObject(config[key])) throw new ConfigError(`配置项 "${key}" 必须是对象`);
   }
   if (!isPlainObject(config.mcp.servers)) throw new ConfigError('配置项 "mcp.servers" 必须是对象');
+  if (!Array.isArray(config.email.accounts)) config.email.accounts = [];
 
   if (env.SPA_PROVIDER) config.provider = env.SPA_PROVIDER;
 

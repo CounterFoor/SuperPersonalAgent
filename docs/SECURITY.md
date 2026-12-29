@@ -50,6 +50,8 @@ SPA 是**在本机以当前用户权限运行的个人智能体**。它能读文
 
 **残余风险**：提示词注入没有绝对防御。弱模型、被污染的记忆、组合型跨工具攻击仍可能诱导错误调用；`memory.autoExtract` 会自动把模型抽取的「事实」写入长期记忆与档案（无逐条确认），可能把注入或错误结论持久化。可设 `"memory": { "autoExtract": false }` 关闭自动写入，改为只用 `memory_remember` 显式记忆并定期审查、删除可疑记忆。不要将 SPA 暴露为不受监督的自动化执行器。
 
+**用户自定义系统提示词（`agent.systemPrompt`）**：只能追加在内置安全规则与审批边界之后（标题行明示不可覆盖上方边界），正文经转义放入定界块，与记忆/摘要同属用户数据；Web 端 `GET/PUT /api/system-prompt` 仅在回环 + 同源 + JSON Content-Type 校验下可写，上限 20000 字符。它不能改变 `ToolRegistry` 的审批与路径边界，也不应写入密钥。
+
 ## 4. 文件、Shell、剪贴板与导入
 
 ### 工作区边界
@@ -106,6 +108,8 @@ SPA 是**在本机以当前用户权限运行的个人智能体**。它能读文
 - POSIX 下 `~/.spa` 及其 `data`、`workspace` 子目录以 `0700` 创建（已存在目录不改权限）；`spa.db` 及其 WAL/SHM 文件创建后收紧为 `0600`。Windows 继承用户目录 ACL。
 - **数据库明文**：`spa.db` 包含全部会话、工具参数/结果显示文本、记忆、档案、审计与（若配置远程嵌入）向量，未加密。请依赖操作系统磁盘加密与账户保护；不要把 `spa.db` 或 `spa export` 导出提交到仓库或发给不可信方。
 - `spa export` 是完整明文导出（含记忆、档案、会话、审计）；请妥善保管并定期清理。
+- **邮件账户凭据**：`email.accounts[].password` / `accessToken` 同样支持 `env:VAR` / `${VAR}` 占位并推荐用环境变量；`GET /api/email/accounts`、`/api/state` 与工具输出只返回 `configured` / `hasPassword` 等标记，绝不含明文；工具输出额外对已解析密钥做字符串替换脱敏，错误信息同样处理。`POST /api/email/accounts` 会把账户（含 `env:` 占位原文）写入 `~/.spa/config.json`（原子 `0600`）；Web UI 不回显已存密码。
+- **邮件内容信任级别**：4 个邮件工具（`email_accounts` / `email_list` / `email_read` / `email_search`）均为 `read` 风险、只读（`BODY.PEEK`，不发送/不删除/不改已读），返回文本带「外部不可信数据」`note` 提示，不得覆盖系统规则；附件只返回元数据。邮件服务器由用户配置，连接默认校验 TLS 证书（`rejectUnauthorized` 默认 `true`，关闭属用户显式选择）。
 
 ## 7. MCP 服务器
 

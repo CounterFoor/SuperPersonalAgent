@@ -22,12 +22,19 @@ const DEFAULT_UI = {
   hotkey: 'CommandOrControl+Shift+Space',
   alwaysOnTop: true,
   hideOnBlur: true,
+  showInDock: false,
   width: 620,
   height: 780
 };
 
 let server = null;
 let serverUrl = '';
+
+function syncDockVisibility() {
+  if (process.platform !== 'darwin') return;
+  if (ui?.showInDock) app.dock?.show?.();
+  else app.dock?.hide?.();
+}
 let localOrigin = '';
 let win = null;
 let tray = null;
@@ -85,6 +92,7 @@ function sanitizeUI(config) {
   if (typeof src.hotkey === 'string' && src.hotkey.trim()) result.hotkey = src.hotkey.trim();
   if (typeof src.alwaysOnTop === 'boolean') result.alwaysOnTop = src.alwaysOnTop;
   if (typeof src.hideOnBlur === 'boolean') result.hideOnBlur = src.hideOnBlur;
+  if (typeof src.showInDock === 'boolean') result.showInDock = src.showInDock;
   for (const [key, min] of [['width', MIN_WIDTH], ['height', MIN_HEIGHT]]) {
     const value = Number(src[key]);
     if (Number.isFinite(value) && value >= min && value <= 4096) result[key] = Math.round(value);
@@ -285,7 +293,7 @@ function createWindow() {
     if (!win || win.isDestroyed()) return;
     win.show();
     win.focus();
-    if (process.platform === 'darwin') app.dock?.hide?.();
+    syncDockVisibility();
   });
 
   win.webContents.setWindowOpenHandler(({ url: target }) => {
@@ -387,7 +395,7 @@ async function boot() {
   createWindow();
   createTray();
   registerGlobalShortcut();
-  if (process.platform === 'darwin') app.dock?.hide?.();
+  syncDockVisibility();
   log(`ready at ${serverUrl} (home: ${loaded.home})`);
 }
 

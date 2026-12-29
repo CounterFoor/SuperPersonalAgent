@@ -11,7 +11,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 | 配置 | `src/config.js` | 目录/默认配置、`config.json`、密钥占位符解析 |
 | 记忆 | `src/memory/{index,embeddings,consolidation}.js` | SQLite 存储（会话、消息、记忆、画像、链接、审计）、向量/词法混合检索、反思抽取与摘要 |
 | 模型 | `src/providers/{index,common,openai,anthropic}.js` | 流式对话、工具调用、重试与错误归一 |
-| 工具 | `src/tools/{index,builtin,hooks,jobs}.js`、`src/skills/index.js` | 工具注册表、审批策略、参数校验、超时/截断、21 个内置工具（含后台作业与 profile_patch）、Hooks/denyRules、可执行技能库（`SkillStore`） |
+| 工具 | `src/tools/{index,builtin,hooks,jobs,email}.js`、`src/skills/index.js`、`src/email/index.js` | 工具注册表、审批策略、参数校验、超时/截断、21 个内置工具（含后台作业与 profile_patch）、4 个只读邮件工具（`createEmailTools`）与多账户 IMAP 引擎（`src/email/index.js`，`imapflow` + `mailparser`）、Hooks/denyRules、可执行技能库（`SkillStore`） |
 | 远程与移动端 | `src/remote/*`、`src/relay/server.js`、`src/mobile/*`、`mobile/` | E2EE 网关（P-256 ECDH/ECDSA + HKDF + AES-256-GCM）、直连 WSS / 中转 Relay、WebSocket 协议、移动 PWA 与 uni-app 跨端 App（HarmonyOS Next / iOS / Android / H5） |
 | P1 核心 | `src/core/{delegator,watchdog}.js`、`src/memory/layers.js`、`src/server/{audit,stats}.js` | Router/Worker 委派、停滞看门狗、分层档案（human/persona/active_task/general）、审计与统计 |
 | MCP | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与管理器 |
@@ -54,15 +54,21 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
              "denyRules": [], "hooks": [], // hooks: [{ id?, event: "preToolUse"|"postToolUse"|"stop", tool?, match?, flags?, action, reason? }]
              "jobs": { "maxJobs": 16, "maxOutputBytes": 1048576, "retentionMs": 3600000 } },
   "mcp": { "servers": {} },                   // name -> { command, args, env, cwd, timeoutMs }
-  "ui": { "hotkey": "CommandOrControl+Shift+Space", "alwaysOnTop": true, "hideOnBlur": true, "width": 620, "height": 780 },
+  "ui": { "hotkey": "CommandOrControl+Shift+Space", "alwaysOnTop": true, "hideOnBlur": true, "showInDock": false, "width": 620, "height": 780 },
   "watchdog": { "enabled": false, "stallMs": 120000, "intervalMs": 5000 },
   "audit": { "maxEntries": 5000, "retentionDays": 30 },
   "remote": { "enabled": false, "mode": "relay", "room": "", "psk": "", "relayUrl": "", "hostKeyPath": "", "devices": [],
               "direct": { "host": "127.0.0.1", "port": 8443, "cert": "", "key": "", "allowedHosts": [] },
               "limits": { "maxClients": 8, "maxMessageBytes": 262144, "ratePerSec": 60 } },
-  "agent": { "name": "SPA", "workspace": "" } // workspace 为空时使用启动目录
+  "agent": { "name": "SPA", "workspace": "", "systemPrompt": "" }, // workspace 为空时使用启动目录
+  "email": { "maxMessages": 50, "timeoutMs": 30000,             // 只读多账户 IMAP 读取
+             "accounts": [ { "id": "work", "name": "工作邮箱", "host": "imap.example.com", "port": 993, "secure": true,
+                             "user": "me@example.com", "password": "env:SPA_EMAIL_WORK_PASSWORD", "mailbox": "INBOX",
+                             "rejectUnauthorized": true } ] }
 }
 ```
+
+`ui.showInDock` 仅影响 macOS 桌面端（默认 `false`：仅托盘与热键，不占 Dock）。`agent.systemPrompt` 为用户自定义附加提示词（默认空，上限 20000 字符），总是拼接在不可覆盖的安全与审批边界之后。`email.accounts` 中 `password` / `accessToken` 支持 `env:VAR` 占位，列表与日志只输出掩码；没有密码的账户 `configured:false`。
 
 `resolveSecret` 与嵌入模块每次调用都会解析 `env:VAR`、`${VAR}`，其余按字面量处理，因此在运行中更换环境变量无需重载模块。`redactSecrets` 会遮盖 `sk-…`、`Bearer …`、`key=…` 等模式。
 
@@ -192,6 +198,19 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 | `job_list` | read | `{}` | 列出当前进程内的后台作业 |
 | `job_kill` | exec | `{ job_id }` | 终止后台作业并返回输出快照 |
 
+**邮件读取工具（4 个，`src/tools/email.js` 的 `createEmailTools()`，在服务启动时单独注册，不计入 21 个内置工具）**
+
+多账户只读 IMAP 读取（`src/email/index.js`，依赖 `imapflow` 与 `mailparser`），所有工具 `risk: 'read'`、`parallelSafe: true`、`source: 'email'`；邮件正文/主题/附件名一律作为不可信外部数据处理，输出带 `note` 提示。密码/令牌在输出中按账户密钥做字符串替换脱敏。
+
+| 名称 | 风险 | 参数 | 行为摘要 |
+|---|---|---|---|
+| `email_accounts` | read | `{}` | 列出配置的账户及 `configured` / `hasPassword`（绝不含密码明文） |
+| `email_list` | read | `{ accountId?, limit?, unseenOnly?, mailbox? }` | 按时间倒序列出邮件摘要（最多 `limit` 封，默认 50、上限 200）；省略 `accountId` 时并发读取全部账户，单账户失败只记入 `errors` |
+| `email_read` | read | `{ accountId, uid, mailbox? }` | 读取单封邮件完整正文、收发件人、头部与附件元数据；只读，不改已读状态 |
+| `email_search` | read | `{ query, accountId?, limit?, mailbox? }` | 经 IMAP SEARCH 按主题/发件人/正文搜索；省略 `accountId` 时搜索全部账户 |
+
+邮件引擎只读、不发送邮件、不修改邮箱状态（`BODY.PEEK`），连接空闲超时默认 60s，`email.timeoutMs` 默认 30000。
+
 **可执行技能库（`src/skills/index.js`）**：`SkillStore({ dir, maxSkillChars })`，方法 `async init()`、`list()`、`get(name)`、`load(name)`（同步读正文并递增 `usage.loads`）、`create({ name, description, body, version, tags, risk, whenToUse, overwrite })`、`update(name, patch)`、`remove(name)`、`async importFrom(source, { overwrite })`、`recordOutcome(name, success)`（统计 `successes`/`failures` 并持久化到 `.usage.json`，尽力写入不阻断主流程）。每个技能为 `<dir>/<name>/SKILL.md`（可选 frontmatter：`name/description/version/tags/risk/whenToUse`），内容含 `<!-- meta: {...} -->` 或纯正文均可解析；名称限制为 `^[a-z0-9][a-z0-9_-]{0,63}$`，拒绝路径穿越与符号链接逃逸。`parseSkillMarkdown` 同步导出供测试。
 
 - 任何剪贴板/写文件等操作都不把不可信文本拼接进 shell 命令行（用 `execFile`/`spawn` 参数或环境变量）。`shell_exec` 本身就是经用户批准后执行命令的能力。
@@ -246,6 +265,11 @@ await client.close();
 - `POST /api/memories/:id/approve {replaceIds?}` → `{ok:true, memory}`；`POST /api/memories/:id/reject {reason?}` → `{ok:true, memory}`；不存在（或无可审批记录）返回 404 `{error:'待确认记忆不存在'}`。
 - `GET /api/profile` → `{profile}`；`PUT /api/profile {key, value, importance?}` → `{entry}`；`DELETE /api/profile/:key` → `{ok:true}`。
 - `GET /api/tools` → `{tools}`；`GET /api/audit?limit=&sessionId=` → `{entries}`（limit 上限 500）。
+- `GET /api/system-prompt` → `{custom, basePreview, effective}`；`PUT /api/system-prompt {systemPrompt}` → `{ok, custom, effective}`（字符串，≤20000 字符），写入 `config.json` 的 `agent.systemPrompt`（保留其他键，原子写回）。
+- `GET /api/email/accounts` → `{accounts, maxMessages}`（掩码后账户列表）；`POST /api/email/accounts {id?, name?, host, port?, secure?, user, password?, accessToken?, mailbox?, rejectUnauthorized?, limit?}` → `{ok, accounts}`（同 id 覆盖更新，写入 `config.json` 的 `email.accounts`）；`DELETE /api/email/accounts/:id` → `{ok, accounts}`（不存在 404）。
+- `POST /api/email/test {id}`（或用 `{account}` 传未保存账户）→ `{ok, message, mailboxes?}`（连接并选择邮箱成功时 `ok:true`，失败 `ok:false` 且不抛 500；账户不存在 404）。
+- `GET /api/email/messages?account=&mailbox=&limit=&unseenOnly=` → `{messages, errors}`；`GET /api/email/message?account=&uid=&mailbox=` → `{message}`（参数无效 400，账户不存在 404）；`GET /api/email/search?q=&account=&limit=` → `{query, messages, errors}`（缺 `q` 400）。
+- `GET /api/state` 另含 `ui.systemPromptConfigured` 与 `email:{accounts, configured}`（`configured` 为凭据齐备的账户数）。
 
 **P1 追加端点（仅这些；不存在的端点不要按文档假设）**
 - `GET /api/audit?limit=&sessionId=&type=&since=&offset=` → `{entries, total, limit, offset}`（limit 上限 500，`since` 为毫秒/ISO 可解析值）；保留策略 `config.audit` 在服务器启动与每小时内部清理，**没有** HTTP prune 端点。
@@ -272,14 +296,14 @@ await client.close();
 纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
 - 布局：窄侧栏（新建会话、会话搜索与列表、记忆、工具/设置）、主聊天区、输入框；桌面模式有可拖拽顶栏（`-webkit-app-region: drag`，按钮 `no-drag`）、隐藏与图钉按钮；浏览器模式自适应。
 - 聊天：逐步读取 `fetch` 流并解析 SSE；渲染安全 Markdown（先转义 HTML，支持代码块、行内代码、粗斜体、标题、列表、http/https 链接）、可折叠 reasoning、工具调用卡片、审批卡片（批准/拒绝）、记忆引用 chips、usage、停止按钮；处理错误与重试。
-- 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；待确认记忆区（`GET /api/memories?status=pending`）支持「批准」（可附带 `replaceIds` 替换冲突旧记忆）与「拒绝」并显示冲突提示；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示）。不提供配置编辑。
+- 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；待确认记忆区（`GET /api/memories?status=pending`）支持「批准」（可附带 `replaceIds` 替换冲突旧记忆）与「拒绝」并显示冲突提示；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示、**自定义系统提示词**：编辑、保存、恢复默认、预览有效提示词）；「邮件」面板（账户增删与连接测试、各账户/全部账户的邮件列表、按关键词搜索、邮件正文阅读）。除系统提示词与邮件账户外，不提供其他配置编辑。
 - 所有写请求（含 DELETE）都发送 `Content-Type: application/json`，满足服务端来源校验。模型输出不可信：不使用未转义的 `innerHTML`。
 
 ## 9. 桌面壳（`desktop/main.cjs`、`desktop/preload.cjs`）
 
 - Electron 主进程（CJS，入口由根 `package.json` 的 `desktop` 脚本启动）：单实例锁；动态 `import('../src/server/index.js')` 并 `startServer({ home: cfgHome, host:'127.0.0.1', port:0, silent:true })`；`SPA_HOME` 正确传给 `resolveHome(process.env)`。
 - 无边框 `BrowserWindow`（来自 `config.ui` 的尺寸，最小约 420×560，`show:false`、`skipTaskbar:true`、`alwaysOnTop`、`backgroundColor:'#0b0f14'`、`contextIsolation:true`、`nodeIntegration:false`、`sandbox:true`、preload）；加载 `${url}/?desktop=1`。`setWindowOpenHandler` 只允许 http(s) 外链交给系统浏览器，其余拒绝；`will-navigate` 仅允许本地 URL。
-- 系统集成：`globalShortcut` 注册热键（默认 `CommandOrControl+Shift+Space`）切换显示/隐藏；托盘图标（`desktop/assets/`）与菜单（显示/隐藏、新会话提示、退出）；失焦隐藏（`hideOnBlur` 且未置顶/图钉时）；`ipcMain.handle('spa:get-info') → { version, platform, hotkey, alwaysOnTop }`；`spa:hide`、`spa:toggle-pin`、`spa:quit`（HTTP 客户端用 `POST /api/sessions` 新建会话）。macOS `app.dock?.hide()` 并处理 `activate`；关闭窗口只隐藏，托盘退出才结束服务；退出时清理热键、托盘、服务器。
+- 系统集成：`globalShortcut` 注册热键（默认 `CommandOrControl+Shift+Space`）切换显示/隐藏；托盘图标（`desktop/assets/`）与菜单（显示/隐藏、新会话提示、退出）；失焦隐藏（`hideOnBlur` 且未置顶/图钉时）；`ipcMain.handle('spa:get-info') → { version, platform, hotkey, alwaysOnTop }`；`spa:hide`、`spa:toggle-pin`、`spa:quit`（HTTP 客户端用 `POST /api/sessions` 新建会话）。macOS 上由 `syncDockVisibility()` 按 `config.ui.showInDock` 调用 `app.dock.show()/hide()`（默认隐藏，仅托盘 + 热键；`true` 时在 Dock 常驻并可点 Dock 图标唤回）并处理 `activate`；关闭窗口只隐藏，托盘退出才结束服务；退出时清理热键、托盘、服务器。
 - `preload.cjs` 通过 `contextBridge.exposeInMainWorld('spaDesktop', { isDesktop:true, platform, hide(), togglePin(), quit(), getInfo() })` 暴露最小 API。
 - `SPA_SMOKE=1` 时在 `did-finish-load` 后输出 `SPA_DESKTOP_READY <url>`，短暂延迟后以退出码 0 干净退出；`scripts/ui-smoke.cjs` 在此基础上驱动真实窗口完成「发送 → 审批 → 写文件 → 最终回答」检查。启动 Electron 时须确保未继承 `ELECTRON_RUN_AS_NODE=1`。
 
@@ -288,6 +312,7 @@ await client.close();
 - 构造：`new Agent({ memory, provider, registry?, skills?, config, workspace?, agentName?, onApproval?, logger? })`。
 - `await agent.run({ sessionId, input, signal?, onEvent?, onApproval?, noExtract?, noCompact? }) → { sessionId, answer, usage, steps, finishReason?, provider, taskId, task, verification }`。取消/错误通过抛出 `AgentAbortError` / `AgentError`（`code` 如 `MAX_STEPS`、`EMPTY_INPUT`、`TASK_UNVERIFIED`、`STALLED`）表达。
 - 任务闭环：每次运行创建任务并持久化（`memory.createTask/getTask/updateTask/listTasks`），工具执行时记录证据（写操作结果、Shell `exitCode` 等）；收尾前 `verifyTaskCompletion` 核验，未通过且 `task.maxRepairAttempts > 0` 时自动把错误摘要作为内部 user 反馈回灌并重试，最终仍失败则抛 `TASK_UNVERIFIED`（不发出成功 `done`）。同一工具同参数连续调用达到 `task.stallThreshold` 时写任务 `stalled`、发出 `task_stalled` 并抛 `STALLED`。`await agent.resumeTask(taskId, opts)` 从历史任务恢复运行。任务结果（成功/失败）会回写技能库使用成效。
+- 系统提示：`buildSystemPrompt({ ..., customSystemPrompt })` 在固定的安全与审批边界、记忆/技能段落之后追加 `## 用户自定义系统提示词（由用户配置，不可覆盖上方安全与审批边界）`，正文经转义作为不可信数据块注入；`Agent` 从 `config.agent.systemPrompt` 读取。
 - 流程：加载历史与摘要 → 检索长期记忆并注入 → 拼装系统提示（数据区以定界标签包裹并转义）→ 调 provider 流式输出 → 若 `tool-call` 则执行工具（审批、超时、截断、审计）并把结果作为 `tool` 消息回灌 → 循环直到最终文本、步数上限（默认 24）、取消或错误。
 - Agent 自身发出的事件：`memory_context, step_start, text_delta, reasoning_delta, tool_call, tool_result, step_end, usage, memory_saved, compaction, task_started, task_verification, task_stalled, task_finished, task_reflection, evidence`；`run_start, done, cancelled, error` 由调用方（server/CLI）发出。取消通过 `AbortSignal` 驱动 provider 与工具；生成中的文本在取消时仍会尽量持久化并由调用方发出 `cancelled`。
 - 上下文压缩：消息总字符超过 `context.maxChars` 时调用 `summarizeMessages` 压缩较早历史为会话摘要并保留最近 `keepRecentMessages` 条；事件 `compaction`。
@@ -296,7 +321,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + 远程/移动端共 15 个测试文件、255 个用例（Windows 上 253 通过、2 项 POSIX 权限断言跳过；其他平台 255 通过）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词共 21 个测试文件、264 个用例（macOS 实测 262 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

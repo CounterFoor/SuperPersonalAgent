@@ -40,6 +40,8 @@
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
     <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4L12 4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 10v4.5m0 2.7v.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4.5 7.5 7.5 5.6 7.5-5.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m20 11.6-8.1 8.1a5 5 0 0 1-7.1-7.1l8.4-8.4a3.3 3.3 0 0 1 4.7 4.7l-8.3 8.3a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   </svg>
 
   <div id="app" class="app">
@@ -82,6 +84,10 @@
           <button id="btn-nav-memory" class="rail-btn" type="button" data-panel="memory" title="记忆" aria-label="记忆">
             <svg class="icon"><use href="#i-brain"></use></svg>
             <span class="rail-tip">记忆</span>
+          </button>
+          <button id="btn-nav-email" class="rail-btn" type="button" data-panel="email" title="邮件" aria-label="邮件">
+            <svg class="icon"><use href="#i-mail"></use></svg>
+            <span class="rail-tip">邮件</span>
           </button>
           <button id="btn-nav-tools" class="rail-btn" type="button" data-panel="tools" title="工具与设置" aria-label="工具与设置">
             <svg class="icon"><use href="#i-sliders"></use></svg>
@@ -286,6 +292,20 @@
             <div class="section-head compact"><h3>可用工具 <span id="tools-count" class="count-pill">0</span></h3></div>
             <div id="tools-list" class="tools-list"></div>
 
+            <div class="section-head compact"><h3>系统提示词</h3></div>
+            <div class="card system-prompt-card">
+              <p class="system-prompt-note">自定义内容会追加在内置规则末尾，仅用于补充偏好与风格，不可覆盖安全与审批边界；保存后立即生效并写入 <code>~/.spa/config.json</code> 的 <code>agent.systemPrompt</code>。</p>
+              <label class="field" for="system-prompt-input"><span>追加内容（最多 20000 字符）</span>
+                <textarea id="system-prompt-input" rows="5" placeholder="例如：回答时先给结论，再列要点……（追加到内置规则之后，不能覆盖安全与审批边界）"></textarea>
+              </label>
+              <div class="system-prompt-actions">
+                <button id="btn-system-prompt-save" class="primary-btn" type="button">保存并立即生效</button>
+                <button id="btn-system-prompt-reset" class="ghost-btn" type="button">清空</button>
+                <button id="btn-system-prompt-preview" class="ghost-btn" type="button">查看完整生效提示词</button>
+              </div>
+              <pre id="system-prompt-preview" class="system-prompt-preview" hidden></pre>
+            </div>
+
             <div class="section-head compact"><h3>热键与配置引导</h3></div>
             <div class="card guide-card">
               <p class="guide-hotkey">桌面呼出热键：<kbd id="hotkey-value">Ctrl + Shift + Space</kbd><span class="guide-note">（可在 <code>~/.spa/config.json</code> 的 <code>ui.hotkey</code> 中修改）</span></p>
@@ -307,6 +327,104 @@
                 </article>
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- EMAIL PANEL -->
+        <section id="panel-email" class="panel panel-scroll" aria-label="邮件" hidden>
+          <div class="panel-inner">
+            <div class="section-head">
+              <div>
+                <h2>邮件</h2>
+                <p>多账号统一读取（只读）</p>
+              </div>
+              <button id="btn-email-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新</button>
+            </div>
+
+            <div class="section-head compact">
+              <h3>邮箱账号 <span id="email-account-count" class="count-pill">0</span></h3>
+            </div>
+            <div id="email-accounts-list" class="email-accounts-list" role="list"></div>
+
+            <div class="card email-account-card">
+              <div class="card-head"><svg class="icon"><use href="#i-plus"></use></svg><h3>添加邮箱账号</h3></div>
+              <form id="email-account-form" class="email-account-form" autocomplete="off">
+                <div class="form-row">
+                  <label class="field" for="email-account-name"><span>显示名称</span>
+                    <input id="email-account-name" type="text" placeholder="例如：工作邮箱（留空则使用邮箱地址）">
+                  </label>
+                  <label class="field" for="email-account-id"><span>标识（可选）</span>
+                    <input id="email-account-id" type="text" placeholder="例如：work，留空自动生成">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field email-field-host" for="email-account-host"><span>IMAP 服务器</span>
+                    <input id="email-account-host" type="text" placeholder="例如：imap.qq.com" required>
+                  </label>
+                  <label class="field email-field-port" for="email-account-port"><span>端口</span>
+                    <input id="email-account-port" type="number" min="1" max="65535" step="1" value="993" required>
+                  </label>
+                  <label class="email-check-field" for="email-account-secure">
+                    <input id="email-account-secure" type="checkbox" checked>
+                    <span>SSL/TLS 加密</span>
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field" for="email-account-user"><span>邮箱账号</span>
+                    <input id="email-account-user" type="text" placeholder="完整邮箱地址，例如 me@qq.com" autocomplete="off" required>
+                  </label>
+                  <label class="field email-field-mailbox" for="email-account-mailbox"><span>默认文件夹</span>
+                    <input id="email-account-mailbox" type="text" value="INBOX" placeholder="INBOX">
+                  </label>
+                </div>
+                <div class="form-row">
+                  <label class="field email-field-password" for="email-account-password"><span>密码 / 授权码</span>
+                    <input id="email-account-password" type="password" placeholder="支持 env:变量名，留空则从环境变量读取" autocomplete="new-password">
+                  </label>
+                  <button id="btn-email-account-save" class="primary-btn" type="submit">保存账号</button>
+                </div>
+              </form>
+              <p class="email-host-hint">常用 IMAP：Gmail <code>imap.gmail.com:993</code> · Outlook/Exchange <code>outlook.office365.com:993</code> · QQ <code>imap.qq.com:993</code> · 163 <code>imap.163.com:993</code> · 企业邮箱按管理员提供。</p>
+            </div>
+
+            <div class="section-head compact">
+              <h3>邮件列表 <span id="email-message-count" class="count-pill">0</span></h3>
+            </div>
+            <div class="card email-toolbar">
+              <div class="email-toolbar-row">
+                <label class="field email-field-account" for="email-filter-account"><span>账号</span>
+                  <select id="email-filter-account" aria-label="按账号筛选">
+                    <option value="">全部账号</option>
+                  </select>
+                </label>
+                <label class="field email-field-limit" for="email-limit"><span>最多读取</span>
+                  <input id="email-limit" type="number" min="1" max="200" step="1" value="20" aria-label="最多读取邮件数">
+                </label>
+                <label class="email-check-field email-check-inline" for="email-unread-only">
+                  <input id="email-unread-only" type="checkbox">
+                  <span>只看未读</span>
+                </label>
+              </div>
+              <div class="email-search-row">
+                <div class="search-box email-search-box">
+                  <svg class="icon"><use href="#i-search"></use></svg>
+                  <input id="email-search-input" type="search" placeholder="搜索主题 / 发件人 / 正文…" autocomplete="off" aria-label="搜索邮件">
+                </div>
+                <button id="btn-email-search" class="primary-btn" type="button">搜索</button>
+                <button id="btn-email-search-clear" class="ghost-btn" type="button">清除搜索</button>
+              </div>
+            </div>
+            <div id="email-errors" class="email-errors" role="alert" hidden></div>
+
+            <div id="email-reader" class="card email-reader" hidden>
+              <div class="email-reader-head">
+                <div class="email-reader-title"><svg class="icon"><use href="#i-mail"></use></svg><span>邮件详情</span></div>
+                <button id="btn-email-reader-close" class="icon-btn" type="button" title="关闭详情" aria-label="关闭邮件详情"><svg class="icon"><use href="#i-close"></use></svg></button>
+              </div>
+              <div id="email-reader-body" class="email-reader-body"></div>
+            </div>
+
+            <div id="email-message-list" class="email-message-list" role="list"></div>
           </div>
         </section>
       </main>

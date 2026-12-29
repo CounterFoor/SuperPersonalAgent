@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import {
   VERSION,
   ConfigError,
+  configPath,
   ensureHome,
   getProviderConfig,
   listProviders,
@@ -24,8 +25,20 @@ import { MemoryStore } from '../memory/index.js';
 import { createEmbedder } from '../memory/embeddings.js';
 import { createProvider } from '../providers/index.js';
 import { ToolRegistry, createBuiltinTools } from '../tools/index.js';
+import { createEmailTools } from '../tools/email.js';
+import {
+  getEmailConfig,
+  listAccounts as listEmailAccounts,
+  listAllMessages as listAllEmailMessages,
+  searchAllMessages as searchAllEmailMessages,
+  listMessages as listSingleAccountMessages,
+  searchMessages as searchSingleAccountMessages,
+  getMessage as getEmailMessage,
+  testAccount as testEmailAccount,
+  closeAll as closeEmailClients,
+} from '../email/index.js';
 import { McpManager } from '../mcp/client.js';
-import { Agent } from '../core/agent.js';
+import { Agent, buildSystemPrompt } from '../core/agent.js';
 import { SkillStore } from '../skills/index.js';
 import {
   writeAudit,
@@ -162,6 +175,99 @@ function readJsonBody(req, limit = MAX_BODY_BYTES) {
       reject(err);
     });
   });
+}
+
+// --- SYSTEM PROMPT CONFIG (delimited) ---------------------------------------------
+const MAX_SYSTEM_PROMPT_CHARS = 20000;
+
+function writeSystemPromptConfig(home, systemPrompt) {
+  const file = configPath(home);
+  let parsed = {};
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (text.trim()) parsed = JSON.parse(text);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+  if (!parsed.agent || typeof parsed.agent !== 'object' || Array.isArray(parsed.agent)) parsed.agent = {};
+  parsed.agent.systemPrompt = systemPrompt;
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(err.code)) throw err;
+      fs.copyFileSync(tmp, file);
+      fs.unlinkSync(tmp);
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+// --- EMAIL ACCOUNTS CONFIG (delimited) ----------------------------------------------
+function writeEmailAccountsConfig(home, accounts) {
+  const file = configPath(home);
+  let parsed = {};
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (text.trim()) parsed = JSON.parse(text);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+  if (!parsed.email || typeof parsed.email !== 'object' || Array.isArray(parsed.email)) parsed.email = {};
+  parsed.email.accounts = accounts;
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(err.code)) throw err;
+      fs.copyFileSync(tmp, file);
+      fs.unlinkSync(tmp);
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function normalizeEmailAccountInput(body) {
+  const str = (v) => (typeof v === 'string' ? v.trim() : '');
+  const rawId = str(body.id) || str(body.name) || str(body.user);
+  const id = rawId.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const host = str(body.host);
+  const user = str(body.user);
+  if (!id) throw new HttpError(400, '账号 id 不能为空');
+  if (!host) throw new HttpError(400, 'IMAP 服务器 host 不能为空');
+  if (!user) throw new HttpError(400, '邮箱账号 user 不能为空');
+  const port = Number(body.port) || (body.secure === false ? 143 : 993);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, 'port 无效');
+  const account = {
+    id,
+    name: str(body.name) || str(body.user),
+    host,
+    port,
+    secure: body.secure !== false,
+    user,
+    password: typeof body.password === 'string' ? body.password : '',
+    mailbox: str(body.mailbox) || 'INBOX',
+    rejectUnauthorized: body.rejectUnauthorized !== false,
+  };
+  if (body.accessToken) account.accessToken = String(body.accessToken);
+  if (Number.isFinite(Number(body.limit)) && Number(body.limit) > 0) account.limit = Math.min(200, Math.round(Number(body.limit)));
+  return account;
 }
 
 function parseLimit(value, fallback, max = 200) {
@@ -374,6 +480,10 @@ export async function startServer(opts = {}) {
   if (jobManager && !registry.jobManager) {
     try { registry.jobManager = jobManager; } catch { /* ignore */ }
   }
+  // --- Email tools (read-only, multi-account IMAP) --------------------------------
+  try {
+    registry.registerMany(createEmailTools({ config, env: process.env }));
+  } catch { /* email tools are optional; server still boots */ }
   let skills = opts.skills || null;
   if (!skills) {
     skills = new SkillStore({ dir: config.skills?.dir || path.join(home, 'skills') });
@@ -888,7 +998,7 @@ export async function startServer(opts = {}) {
       tools: registry.list().map((t) => ({ name: t.name, risk: t.risk, source: t.source || 'builtin' })),
       memory: stats,
       profile,
-      ui: { hotkey: config.ui?.hotkey || 'CommandOrControl+Shift+Space', desktop: false },
+      ui: { hotkey: config.ui?.hotkey || 'CommandOrControl+Shift+Space', desktop: false, systemPromptConfigured: Boolean(config.agent?.systemPrompt) },
       mcp: {
         servers: Object.keys(mcpManager?.servers || {}),
         errors: mcpErrors,
@@ -896,6 +1006,12 @@ export async function startServer(opts = {}) {
       jobs: jobsSummary,
       audit: auditInfo,
       skills: skillsInfo,
+      email: (() => {
+        try {
+          const accounts = listEmailAccounts(config, process.env);
+          return { accounts, configured: accounts.filter((a) => a.configured).length };
+        } catch { return { accounts: [], configured: 0 }; }
+      })(),
       activeRuns: activeRuns.size,
     };
   }
@@ -1374,6 +1490,110 @@ export async function startServer(opts = {}) {
       return sendJson(res, 200, { ok: true, memory: updated });
     }
 
+    // --- System prompt (delimited) ---
+    if (pathname === '/api/system-prompt' && method === 'GET') {
+      const custom = config.agent?.systemPrompt || '';
+      return sendJson(res, 200, {
+        custom,
+        basePreview: buildSystemPrompt({ customSystemPrompt: '' }),
+        effective: buildSystemPrompt({ customSystemPrompt: custom }),
+      });
+    }
+    if (pathname === '/api/system-prompt' && method === 'PUT') {
+      const body = await readJsonBody(req);
+      if (typeof body.systemPrompt !== 'string') throw new HttpError(400, 'systemPrompt 必须是字符串');
+      if (body.systemPrompt.length > MAX_SYSTEM_PROMPT_CHARS) {
+        throw new HttpError(400, `systemPrompt 不能超过 ${MAX_SYSTEM_PROMPT_CHARS} 字符`);
+      }
+      const custom = body.systemPrompt;
+      writeSystemPromptConfig(config.home, custom);
+      config.agent.systemPrompt = custom;
+      return sendJson(res, 200, {
+        ok: true,
+        custom,
+        effective: buildSystemPrompt({ customSystemPrompt: custom }),
+      });
+    }
+
+    // --- Email (delimited) ---
+    if (pathname === '/api/email/accounts' && method === 'GET') {
+      const accounts = listEmailAccounts(config, process.env);
+      return sendJson(res, 200, { accounts, maxMessages: getEmailConfig(config).maxMessages });
+    }
+    if (pathname === '/api/email/accounts' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const account = normalizeEmailAccountInput(body);
+      const accounts = Array.isArray(config.email?.accounts) ? [...config.email.accounts] : [];
+      const idx = accounts.findIndex((a) => a && a.id === account.id);
+      if (idx >= 0) accounts[idx] = { ...accounts[idx], ...account };
+      else accounts.push(account);
+      writeEmailAccountsConfig(config.home, accounts);
+      config.email = { ...(config.email || {}), accounts };
+      return sendJson(res, 200, { ok: true, accounts: listEmailAccounts(config, process.env) });
+    }
+    if (pathname.startsWith('/api/email/accounts/') && method === 'DELETE') {
+      const id = decodeParam(pathname.slice('/api/email/accounts/'.length));
+      const accounts = Array.isArray(config.email?.accounts) ? config.email.accounts.filter((a) => a && a.id !== id) : [];
+      if (accounts.length === (config.email?.accounts?.length || 0)) throw new HttpError(404, '邮件账号不存在');
+      writeEmailAccountsConfig(config.home, accounts);
+      config.email = { ...(config.email || {}), accounts };
+      return sendJson(res, 200, { ok: true, accounts: listEmailAccounts(config, process.env) });
+    }
+    if (pathname === '/api/email/test' && method === 'POST') {
+      const body = await readJsonBody(req);
+      let account = Array.isArray(config.email?.accounts) ? config.email.accounts.find((a) => a && a.id === body.id) : null;
+      if (!account && body.account && typeof body.account === 'object') account = normalizeEmailAccountInput(body.account);
+      if (!account) throw new HttpError(404, '邮件账号不存在');
+      const result = await testEmailAccount(account, process.env);
+      return sendJson(res, 200, result);
+    }
+    if (pathname === '/api/email/messages' && method === 'GET') {
+      const accountId = (url.searchParams.get('account') || '').trim();
+      const mailbox = (url.searchParams.get('mailbox') || '').trim() || undefined;
+      const limit = parseLimit(url.searchParams.get('limit'), getEmailConfig(config).maxMessages, 200);
+      const unseenOnly = ['1', 'true', 'yes'].includes(String(url.searchParams.get('unseenOnly') || '').toLowerCase());
+      const accounts = Array.isArray(config.email?.accounts) ? config.email.accounts : [];
+      if (!accounts.length) return sendJson(res, 200, { messages: [], errors: [], accounts: [] });
+      if (accountId) {
+        const account = accounts.find((a) => a && a.id === accountId);
+        if (!account) throw new HttpError(404, '邮件账号不存在');
+        try {
+          const messages = await listSingleAccountMessages(account, { limit, mailbox, unseenOnly, env: process.env, config });
+          return sendJson(res, 200, { messages, errors: [] });
+        } catch (err) {
+          return sendJson(res, 200, { messages: [], errors: [{ accountId, error: err?.message || String(err) }] });
+        }
+      }
+      const result = await listAllEmailMessages(accounts, { limit, mailbox, unseenOnly, env: process.env, config });
+      return sendJson(res, 200, result);
+    }
+    if (pathname === '/api/email/message' && method === 'GET') {
+      const accountId = (url.searchParams.get('account') || '').trim();
+      const uid = Number(url.searchParams.get('uid'));
+      const mailbox = (url.searchParams.get('mailbox') || '').trim() || undefined;
+      if (!accountId) throw new HttpError(400, '缺少 account 参数');
+      if (!Number.isInteger(uid) || uid <= 0) throw new HttpError(400, 'uid 无效');
+      const account = (config.email?.accounts || []).find((a) => a && a.id === accountId);
+      if (!account) throw new HttpError(404, '邮件账号不存在');
+      const message = await getEmailMessage(account, uid, { mailbox, env: process.env, config });
+      return sendJson(res, 200, { message });
+    }
+    if (pathname === '/api/email/search' && method === 'GET') {
+      const query = (url.searchParams.get('q') || '').trim();
+      if (!query) throw new HttpError(400, '缺少搜索关键词 q');
+      const accountId = (url.searchParams.get('account') || '').trim();
+      const limit = parseLimit(url.searchParams.get('limit'), 20, 100);
+      const accounts = Array.isArray(config.email?.accounts) ? config.email.accounts : [];
+      if (accountId) {
+        const account = accounts.find((a) => a && a.id === accountId);
+        if (!account) throw new HttpError(404, '邮件账号不存在');
+        const messages = await searchSingleAccountMessages(account, { query, limit, env: process.env, config });
+        return sendJson(res, 200, { query, messages, errors: [] });
+      }
+      const result = await searchAllEmailMessages(accounts, { query, limit, env: process.env, config });
+      return sendJson(res, 200, { query, ...result });
+    }
+
     // --- Profile ---
     if (pathname === '/api/profile' && method === 'GET') {
       const blockRaw = url.searchParams.get('block');
@@ -1600,6 +1820,7 @@ export async function startServer(opts = {}) {
   }).catch(async (err) => {
     clearInterval(auditPruneTimer);
     closeJobs();
+    try { await closeEmailClients(); } catch { /* ignore */ }
     try { await mcpManager?.closeAll(); } catch { /* ignore */ }
     try { memory.close(); } catch { /* ignore */ }
     if (err?.code === 'EADDRINUSE') {
@@ -1641,7 +1862,8 @@ export async function startServer(opts = {}) {
         try { server.closeIdleConnections?.(); } catch { /* ignore */ }
       });
       closeJobs();
-      try { await mcpManager?.closeAll(); } catch { /* ignore */ }
+      try { await closeEmailClients(); } catch { /* ignore */ }
+    try { await mcpManager?.closeAll(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
     })();
     return closePromise;
