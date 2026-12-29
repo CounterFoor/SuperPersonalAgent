@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src * wss: https: ws:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="color-scheme" content="dark light">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="SPA">
+  <title>SPA 移动端</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11.5 12 3l9 8.5V21h-6v-6H9v6H3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-tasks" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m8 12 3 3 5-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-memory" viewBox="0 0 24 24"><path d="M12 3c-4.5 0-7 3-7 6 0 1.6.6 3 2 4v2h10v-2c1.4-1 2-2.4 2-4 0-3-2.5-6-7-6zM9 15v5m6-5v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="M4 12 21 4l-4 16-5-6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.5-4.5M4 13a8 8 0 0 0 14.5 4.5M5 3v4h4M19 21v-4h-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="m20 20-4.2-4.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M9 7V5h6v2m-8 0 1 13h8l1-13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.2 2.9 7.5 7 9 4.1-1.5 7-4.8 7-9V6z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m9 12 2 2 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </svg>
+
+  <div id="app" class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <div class="brand-text">
+          <strong>SPA 移动端</strong>
+          <small id="connection-label">未配对</small>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="connection-status" class="status-badge" data-state="idle">未连接</span>
+        <button id="btn-theme" class="icon-btn" type="button" title="切换主题" aria-label="切换主题">
+          <svg class="icon" aria-hidden="true"><use href="#i-theme"></use></svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="security-banner" class="banner danger" role="alert" hidden></div>
+    <div id="offline-banner" class="banner warn" role="status" hidden>当前离线：操作需等待网络恢复。</div>
+
+    <main id="main" class="main">
+      <!-- 配对 / 邀请 -->
+      <section id="view-pair" class="view" hidden>
+        <div class="card">
+          <div class="card-head">
+            <h2>配对主机</h2>
+            <span class="pill">端到端加密</span>
+          </div>
+          <p class="muted">粘贴主机生成的配对邀请：<code>spa://pair?d=…</code>、<code>#pair=…</code> 链接或 JSON。首次配对需要邀请里的 PSK，授权后重连只凭本机设备密钥。</p>
+          <label class="field-label" for="invite-input">配对邀请</label>
+          <textarea id="invite-input" rows="4" placeholder="spa://pair?d=… 或 {&quot;v&quot;:1,...}" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+          <div class="row wrap">
+            <button id="btn-pair" class="btn primary" type="button">解析并连接</button>
+            <button id="btn-pair-forget" class="btn ghost" type="button">忘记配对</button>
+          </div>
+          <p id="pair-message" class="notice" role="status"></p>
+        </div>
+        <div class="card">
+          <h3>本机设备密钥</h3>
+          <p class="muted">P-256 ECDSA 身份密钥，由 WebCrypto 生成，仅保存在本机浏览器（localStorage JWK）。主机授权后，重连不再需要 PSK。</p>
+          <code id="device-fingerprint" class="mono block">—</code>
+          <button id="btn-regen-device" class="btn ghost small" type="button">重新生成设备密钥</button>
+        </div>
+      </section>
+
+      <!-- 主机总览 -->
+      <section id="view-home" class="view" hidden>
+        <div class="section-head">
+          <h2>主机总览</h2>
+          <button id="btn-home-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+        </div>
+        <div id="home-content" class="stack"></div>
+      </section>
+
+      <!-- 对话 -->
+      <section id="view-chat" class="view chat-view" hidden>
+        <div class="run-tabs-bar">
+          <div id="run-tabs" class="run-tabs" role="tablist" aria-label="运行标签"></div>
+          <button id="btn-new-tab" class="icon-btn" type="button" title="新建对话标签" aria-label="新建对话标签">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+          </button>
+        </div>
+        <div id="sessions-panel" class="sessions-panel" hidden>
+          <div class="row between">
+            <strong>会话</strong>
+            <button id="btn-new-session" class="btn small primary" type="button">新会话</button>
+          </div>
+          <div id="sessions-list" class="list"></div>
+        </div>
+        <div class="chat-toolbar">
+          <button id="btn-toggle-sessions" class="btn ghost small" type="button">会话列表</button>
+          <span id="composer-status" class="muted small">未连接</span>
+        </div>
+        <div id="chat-messages" class="messages" role="log" aria-live="polite"></div>
+        <form id="composer" class="composer" autocomplete="off">
+          <textarea id="composer-input" rows="1" placeholder="输入消息…" enterkeyhint="send"></textarea>
+          <button id="btn-send" class="btn primary icon-text" type="submit" title="发送" aria-label="发送">
+            <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg><span>发送</span>
+          </button>
+          <button id="btn-stop" class="btn danger icon-text" type="button" title="取消当前运行" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-stop"></use></svg><span>取消</span>
+          </button>
+        </form>
+      </section>
+
+      <!-- 任务 -->
+      <section id="view-tasks" class="view" hidden>
+        <div class="section-head">
+          <h2>任务</h2>
+          <button id="btn-tasks-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+        </div>
+        <form id="task-form" class="card form-card" autocomplete="off">
+          <label class="field-label" for="task-input">新建任务</label>
+          <textarea id="task-input" rows="2" placeholder="描述要让主机完成的任务目标…"></textarea>
+          <button id="btn-task-create" class="btn primary" type="submit">创建并开始任务</button>
+        </form>
+        <div id="tasks-list" class="list"></div>
+        <div id="task-detail" class="card detail" hidden></div>
+      </section>
+
+      <!-- 记忆 -->
+      <section id="view-memory" class="view" hidden>
+        <div class="section-head">
+          <h2>记忆</h2>
+          <button id="btn-memory-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+        </div>
+        <form id="memory-search-form" class="card filter-card" autocomplete="off">
+          <div class="search-row">
+            <input id="memory-search" type="search" placeholder="搜索记忆…" enterkeyhint="search">
+            <button id="btn-memory-search" class="btn primary icon-btn-text" type="submit" aria-label="搜索">
+              <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><span>搜索</span>
+            </button>
+          </div>
+          <div class="row wrap">
+            <select id="memory-kind-filter" aria-label="按类型过滤">
+              <option value="">全部类型</option>
+              <option value="fact">fact · 事实</option>
+              <option value="preference">preference · 偏好</option>
+              <option value="episode">episode · 经历</option>
+              <option value="decision">decision · 决策</option>
+              <option value="skill">skill · 技能</option>
+              <option value="profile">profile · 档案</option>
+            </select>
+            <select id="memory-status-filter" aria-label="按状态过滤">
+              <option value="">全部状态</option>
+              <option value="active">active · 生效</option>
+              <option value="pending">pending · 待审批</option>
+              <option value="archived">archived · 归档</option>
+            </select>
+          </div>
+        </form>
+        <details class="card add-card">
+          <summary>添加记忆</summary>
+          <form id="memory-add-form" class="stack" autocomplete="off">
+            <label class="field-label" for="memory-content">内容</label>
+            <textarea id="memory-content" rows="3" placeholder="要记住的内容…"></textarea>
+            <div class="row wrap">
+              <select id="memory-kind" aria-label="记忆类型">
+                <option value="fact">fact · 事实</option>
+                <option value="preference">preference · 偏好</option>
+                <option value="decision">decision · 决策</option>
+                <option value="skill">skill · 技能</option>
+                <option value="episode">episode · 经历</option>
+              </select>
+              <label class="inline-range">重要度 <input id="memory-importance" type="range" min="0" max="1" step="0.05" value="0.5"><span id="memory-importance-value">0.50</span></label>
+            </div>
+            <button id="btn-memory-add" class="btn primary" type="submit">保存记忆</button>
+          </form>
+        </details>
+        <div id="memories-list" class="list"></div>
+        <button id="btn-memory-more" class="btn ghost block" type="button" hidden>加载更多</button>
+      </section>
+
+      <!-- 更多：档案 / 审计 / 统计 / 工具技能 / Jobs / 连接 -->
+      <section id="view-more" class="view" hidden>
+        <div class="section-head"><h2>更多</h2></div>
+        <div id="more-tabs" class="segmented" role="tablist" aria-label="更多功能">
+          <button class="seg-btn active" type="button" data-more="profile" role="tab">档案</button>
+          <button class="seg-btn" type="button" data-more="audit" role="tab">审计</button>
+          <button class="seg-btn" type="button" data-more="stats" role="tab">统计</button>
+          <button class="seg-btn" type="button" data-more="tools" role="tab">工具</button>
+          <button class="seg-btn" type="button" data-more="skills" role="tab">技能</button>
+          <button class="seg-btn" type="button" data-more="jobs" role="tab">Jobs</button>
+          <button class="seg-btn" type="button" data-more="connection" role="tab">连接</button>
+        </div>
+
+        <div id="more-profile" class="more-panel" data-panel="profile">
+          <div class="section-head">
+            <h3>档案</h3>
+            <button id="btn-profile-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新档案">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <form id="profile-form" class="card form-card" autocomplete="off">
+            <div class="row wrap">
+              <input id="profile-key" type="text" placeholder="键（如 language / timezone）" autocapitalize="off">
+              <input id="profile-block" type="text" placeholder="区块（默认 identity）" value="identity" autocapitalize="off">
+            </div>
+            <textarea id="profile-value" rows="2" placeholder="值"></textarea>
+            <div class="row wrap">
+              <label class="inline-range">重要度 <input id="profile-importance" type="range" min="0" max="1" step="0.05" value="0.5"><span id="profile-importance-value">0.50</span></label>
+              <button id="btn-profile-save" class="btn primary" type="submit">保存档案项</button>
+            </div>
+          </form>
+          <div id="profile-list" class="list"></div>
+        </div>
+
+        <div id="more-audit" class="more-panel" data-panel="audit" hidden>
+          <div class="section-head">
+            <h3>审计</h3>
+            <button id="btn-audit-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新审计">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <form id="audit-filter-form" class="card filter-card" autocomplete="off">
+            <div class="row wrap">
+              <select id="audit-type" aria-label="审计类型">
+                <option value="">全部类型</option>
+                <option value="tool_call">tool_call</option>
+                <option value="approval">approval</option>
+                <option value="task">task</option>
+                <option value="memory">memory</option>
+                <option value="mcp">mcp</option>
+                <option value="run">run</option>
+                <option value="config">config</option>
+                <option value="error">error</option>
+              </select>
+              <input id="audit-since" type="datetime-local" aria-label="起始时间">
+              <button id="btn-audit-filter" class="btn primary" type="submit">过滤</button>
+            </div>
+          </form>
+          <div id="audit-list" class="list"></div>
+        </div>
+
+        <div id="more-stats" class="more-panel" data-panel="stats" hidden>
+          <div class="section-head">
+            <h3>统计</h3>
+            <button id="btn-stats-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新统计">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <div id="stats-cards" class="stat-grid"></div>
+          <div id="stats-extra" class="stack"></div>
+        </div>
+
+        <div id="more-tools" class="more-panel" data-panel="tools" hidden>
+          <div class="section-head">
+            <h3>工具</h3>
+            <button id="btn-tools-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新工具">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <div id="tools-list" class="list"></div>
+        </div>
+
+        <div id="more-skills" class="more-panel" data-panel="skills" hidden>
+          <div class="section-head">
+            <h3>技能</h3>
+            <button id="btn-skills-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新技能">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <div id="skills-list" class="list"></div>
+        </div>
+
+        <div id="more-jobs" class="more-panel" data-panel="jobs" hidden>
+          <div class="section-head">
+            <h3>Jobs</h3>
+            <button id="btn-jobs-refresh" class="icon-btn" type="button" title="刷新" aria-label="刷新 Jobs">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+            </button>
+          </div>
+          <div id="jobs-list" class="list"></div>
+          <div id="job-output-wrap" class="card detail" hidden>
+            <div class="row between">
+              <strong id="job-output-title">输出</strong>
+              <button id="btn-job-output-close" class="btn ghost small" type="button">关闭</button>
+            </div>
+            <pre id="job-output" class="output"></pre>
+          </div>
+        </div>
+
+        <div id="more-connection" class="more-panel" data-panel="connection" hidden>
+          <div class="section-head"><h3>连接与安全</h3></div>
+          <div id="connection-detail" class="card detail"></div>
+          <div class="row wrap pad">
+            <button id="btn-reconnect" class="btn primary" type="button">重新握手/连接</button>
+            <button id="btn-disconnect" class="btn ghost" type="button">断开</button>
+            <button id="btn-open-pair" class="btn ghost" type="button">粘贴新邀请</button>
+            <button id="btn-forget-pairing" class="btn danger" type="button">忘记配对</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <nav id="bottom-nav" class="bottom-nav" aria-label="主导航">
+      <button class="nav-btn" type="button" data-view="home" aria-label="主机">
+        <svg class="icon" aria-hidden="true"><use href="#i-home"></use></svg><span>主机</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="chat" aria-label="对话">
+        <svg class="icon" aria-hidden="true"><use href="#i-chat"></use></svg><span>对话</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="tasks" aria-label="任务">
+        <svg class="icon" aria-hidden="true"><use href="#i-tasks"></use></svg><span>任务</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="memory" aria-label="记忆">
+        <svg class="icon" aria-hidden="true"><use href="#i-memory"></use></svg><span>记忆</span>
+      </button>
+      <button class="nav-btn" type="button" data-view="more" aria-label="更多">
+        <svg class="icon" aria-hidden="true"><use href="#i-more"></use></svg><span>更多</span>
+      </button>
+    </nav>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

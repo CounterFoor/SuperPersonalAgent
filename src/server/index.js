@@ -27,10 +27,26 @@ import { ToolRegistry, createBuiltinTools } from '../tools/index.js';
 import { McpManager } from '../mcp/client.js';
 import { Agent } from '../core/agent.js';
 import { SkillStore } from '../skills/index.js';
+import {
+  writeAudit,
+  queryAudit,
+  fetchAllAudit,
+  summarizeAudit,
+} from './audit.js';
+import { StatsTracker, buildStats, normalizeUsage } from './stats.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WEB_DIR = path.resolve(__dirname, '..', 'web');
+const DEFAULT_MOBILE_DIR = path.resolve(__dirname, '..', 'mobile');
+const PROFILE_BLOCKS = new Set(['human', 'persona', 'active_task', 'general']);
+const WEB_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
+  "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+const MOBILE_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; connect-src * wss: https:; " +
+  "img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -44,6 +60,7 @@ const MIME = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.ico': 'image/x-icon',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
@@ -199,8 +216,23 @@ function isInsideDir(candidate, root) {
   return candidate === root || candidate.startsWith(root + path.sep);
 }
 
-function serveStatic(req, res, pathname) {
-  let rel = pathname;
+function encodeOffsetCursor(payload) {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+function parseCursorOffset(cursor) {
+  if (!cursor) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(String(cursor), 'base64url').toString('utf8'));
+    const offset = Number(parsed?.offset);
+    return Number.isFinite(offset) && offset >= 0 ? Math.floor(offset) : null;
+  } catch {
+    return null;
+  }
+}
+
+function serveStaticFrom(req, res, relPath, rootDir, { mobile = false } = {}) {
+  let rel = relPath || '/';
   if (rel === '/') rel = '/index.html';
   let decoded;
   try {
@@ -209,15 +241,15 @@ function serveStatic(req, res, pathname) {
     return sendText(res, 400, 'Bad request');
   }
   if (decoded.includes('\0')) return sendText(res, 400, 'Bad request');
-  const filePath = path.resolve(WEB_DIR, `.${decoded}`);
-  if (!isInsideDir(filePath, WEB_DIR)) {
+  const filePath = path.resolve(rootDir, `.${decoded}`);
+  if (!isInsideDir(filePath, rootDir)) {
     return sendText(res, 403, 'Forbidden');
   }
-  // Symlink/junction guard: the real target must also stay inside the real web root.
+  // Symlink/junction guard: the real target must also stay inside the real root.
   let realRoot;
   let realFile;
   try {
-    realRoot = fs.realpathSync(WEB_DIR);
+    realRoot = fs.realpathSync(rootDir);
     realFile = fs.realpathSync(filePath);
   } catch {
     return sendText(res, 404, 'Not found');
@@ -242,10 +274,7 @@ function serveStatic(req, res, pathname) {
     'referrer-policy': 'no-referrer',
   };
   if (ext === '.html') {
-    headers['content-security-policy'] =
-      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-      "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
-      "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+    headers['content-security-policy'] = mobile ? MOBILE_CSP : WEB_CSP;
   }
   res.writeHead(200, headers);
   if (req.method === 'HEAD') return res.end();
@@ -254,6 +283,19 @@ function serveStatic(req, res, pathname) {
     if (!res.writableEnded) res.end();
   });
   stream.pipe(res);
+}
+
+function serveStatic(req, res, pathname) {
+  return serveStaticFrom(req, res, pathname, WEB_DIR);
+}
+
+/** Map `/m` and `/m/...` onto the mobile web app directory (traversal-safe). */
+function serveMobile(req, res, pathname, mobileDir) {
+  let rel;
+  if (pathname === '/m' || pathname === '/m/') rel = '/';
+  else rel = pathname.slice(2); // keep the leading '/'
+  if (!rel.startsWith('/')) rel = `/${rel}`;
+  return serveStaticFrom(req, res, rel, mobileDir, { mobile: true });
 }
 
 /**
@@ -267,6 +309,8 @@ function serveStatic(req, res, pathname) {
  * @param {Function} [opts.fetchImpl] fetch implementation for providers/tools/embeddings (tests)
  * @param {object} [opts.memory] optional injected MemoryStore-like instance (tests)
  * @param {object} [opts.mcpManager] optional injected MCP manager (tests)
+ * @param {object} [opts.jobManager] optional injected JobManager (tests)
+ * @param {string} [opts.mobileDir] directory served under `/m/` (defaults to src/mobile)
  */
 export async function startServer(opts = {}) {
   const home = path.resolve(opts.home || resolveHome());
@@ -277,6 +321,7 @@ export async function startServer(opts = {}) {
   const silent = opts.silent === true;
   const fetchImpl = opts.fetchImpl || globalThis.fetch;
   const approvalTimeoutMs = Number(opts.approvalTimeoutMs) > 0 ? Number(opts.approvalTimeoutMs) : 180000;
+  const mobileDir = path.resolve(opts.mobileDir || DEFAULT_MOBILE_DIR);
 
   // --- Memory ---------------------------------------------------------------------
   let memory = opts.memory;
@@ -287,22 +332,125 @@ export async function startServer(opts = {}) {
   }
 
   // --- Tools ----------------------------------------------------------------------
+  // JobManager is optional: another workflow may or may not provide tools/jobs.js.
+  let jobManager = opts.jobManager || null;
+  if (!jobManager) {
+    try {
+      const jobsModule = await import('../tools/jobs.js');
+      const JobManagerCtor = jobsModule.JobManager || jobsModule.default || null;
+      if (typeof JobManagerCtor === 'function') {
+        jobManager = new JobManagerCtor(config.tools?.jobs || {});
+      }
+    } catch {
+      /* tools/jobs.js is optional; /api/jobs and background tools degrade gracefully */
+    }
+  }
+  const closeJobs = () => {
+    try {
+      if (typeof jobManager?.close === 'function') jobManager.close();
+      else if (typeof jobManager?.cleanup === 'function') jobManager.cleanup();
+    } catch { /* ignore */ }
+  };
   const registry = new ToolRegistry({
     config,
     workspace: config.agent.workspace,
     memory,
     fetchImpl,
+    ...(jobManager ? { jobManager } : {}),
   });
   try {
-    registry.registerMany(createBuiltinTools({ workspace: config.agent.workspace, memory, config, fetchImpl }));
+    registry.registerMany(createBuiltinTools({
+      workspace: config.agent.workspace,
+      memory,
+      config,
+      fetchImpl,
+      ...(jobManager ? { jobManager } : {}),
+    }));
   } catch (err) {
+    closeJobs();
     try { memory.close(); } catch { /* ignore */ }
     throw err;
+  }
+  if (jobManager && !registry.jobManager) {
+    try { registry.jobManager = jobManager; } catch { /* ignore */ }
   }
   let skills = opts.skills || null;
   if (!skills) {
     skills = new SkillStore({ dir: config.skills?.dir || path.join(home, 'skills') });
     try { await skills.init(); } catch { /* skill store is optional */ }
+  }
+
+  // --- delegated_run tool (optional; depends on src/core/delegator.js) -------------
+  let delegateTaskFn = null;
+  try {
+    const delegator = await import('../core/delegator.js');
+    if (typeof delegator.delegateTask === 'function') delegateTaskFn = delegator.delegateTask;
+  } catch {
+    /* delegator is optional; skip registering delegated_run when unavailable */
+  }
+  if (delegateTaskFn) {
+    try {
+      registry.register({
+        name: 'delegated_run',
+        description: 'Delegate a self-contained subtask to a restricted worker agent with its own session and return its summarized result.',
+        parameters: {
+          type: 'object',
+          properties: {
+            input: { type: 'string', description: 'Subtask instruction for the worker agent.' },
+            allowed_tools: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'Optional allow-list of tool names the worker may use.',
+            },
+            max_steps: { type: 'integer', description: 'Optional maximum number of worker steps.' },
+          },
+          required: ['input'],
+        },
+        risk: 'exec',
+        source: 'server',
+        async handler(args, ctx = {}) {
+          const input = typeof args?.input === 'string' ? args.input.trim() : '';
+          if (!input) throw new Error('input 不能为空');
+          if (input.length > 100000) throw new Error('input 过长');
+          const allowedTools = Array.isArray(args.allowed_tools)
+            ? args.allowed_tools.filter((name) => typeof name === 'string' && name.trim())
+            : null;
+          const maxStepsRaw = Number(args.max_steps);
+          const maxSteps = Number.isFinite(maxStepsRaw) && maxStepsRaw > 0 ? Math.round(maxStepsRaw) : null;
+          let parentAgent = ctx.parentAgent || null;
+          if (!parentAgent) {
+            let provider;
+            try {
+              provider = resolveProvider(config.provider);
+            } catch (err) {
+              throw new Error(`delegated_run 无法解析模型提供方：${err?.message || err}`);
+            }
+            parentAgent = new Agent({
+              memory,
+              provider,
+              registry,
+              skills,
+              config,
+              workspace: config.agent.workspace,
+              onApproval: ctx.onApproval || null,
+              logger: silent ? { debug() {} } : console,
+            });
+          }
+          const result = await delegateTaskFn({
+            parentAgent,
+            parentSessionId: ctx.sessionId || null,
+            input,
+            allowedTools,
+            maxSteps,
+            signal: ctx.signal,
+            onEvent: () => {},
+          });
+          return JSON.stringify(result ?? null);
+        },
+      });
+    } catch {
+      /* registering the optional tool must never break server startup */
+    }
   }
 
   // --- MCP servers (failures are isolated and reported in /api/state) -------------
@@ -337,7 +485,11 @@ export async function startServer(opts = {}) {
     return provider;
   }
 
-  const activeRuns = new Map(); // runId -> { sessionId, controller, approvals, startedAt, provider }
+  const activeRuns = new Map(); // runId -> { sessionId, controller, approvals, startedAt, provider, ... }
+  const statsTracker = new StatsTracker();
+  const runSummaries = new Map(); // runId -> bounded summary for GET /api/tasks/:id
+  const RUN_SUMMARY_LIMIT = 200;
+  const TASK_EVENT_LIMIT = 100;
   let closing = false;
 
   function abortRun(run) {
@@ -355,6 +507,334 @@ export async function startServer(opts = {}) {
       if (pending) return { runId, run, pending };
     }
     return null;
+  }
+
+  function resolveTaskIdWaiters(run, taskId) {
+    if (!run || !taskId) return;
+    if (!Array.isArray(run.taskIdWaiters)) return;
+    const waiters = run.taskIdWaiters.splice(0);
+    for (const fn of waiters) {
+      try { fn(taskId); } catch { /* ignore */ }
+    }
+  }
+
+  function setRunTaskId(run, taskId) {
+    if (!run || !taskId || run.taskId) return;
+    run.taskId = String(taskId);
+    resolveTaskIdWaiters(run, run.taskId);
+  }
+
+  /** Capture agent events for audit/stats without changing the SSE event order. */
+  function captureRunEvent(run, ev) {
+    if (!run || !ev || typeof ev !== 'object') return;
+    if (run.captureEvents && Array.isArray(run.events)) {
+      run.events.push(ev);
+      if (run.events.length > TASK_EVENT_LIMIT) run.events.splice(0, run.events.length - TASK_EVENT_LIMIT);
+    }
+    if (ev.taskId && !run.taskId) setRunTaskId(run, ev.taskId);
+    if (ev.type === 'usage') {
+      const usage = normalizeUsage(ev);
+      if (usage) {
+        run.lastUsage = usage;
+        statsTracker.noteUsage(run.runId, usage);
+      }
+    }
+    if (ev.type === 'task_started' && ev.taskId) {
+      if (!run.auditedTaskStarts) run.auditedTaskStarts = new Set();
+      const key = String(ev.taskId);
+      if (!run.auditedTaskStarts.has(key)) {
+        run.auditedTaskStarts.add(key);
+        writeAudit(memory, {
+          type: 'task_started',
+          sessionId: run.sessionId,
+          data: {
+            runId: run.runId,
+            taskId: ev.taskId,
+            ...(typeof ev.goal === 'string' ? { goal: ev.goal.slice(0, 500) } : {}),
+            ...(ev.resumedFrom ? { resumedFrom: ev.resumedFrom } : {}),
+          },
+        });
+      }
+    }
+    if (ev.type === 'task_finished' && ev.taskId) {
+      if (!run.auditedTaskFinishes) run.auditedTaskFinishes = new Set();
+      const key = `${ev.taskId}:${ev.status || ''}`;
+      if (!run.auditedTaskFinishes.has(key)) {
+        run.auditedTaskFinishes.add(key);
+        writeAudit(memory, {
+          type: 'task_finished',
+          sessionId: run.sessionId,
+          data: {
+            runId: run.runId,
+            taskId: ev.taskId,
+            status: ev.status ?? null,
+            verified: ev.verified ?? null,
+          },
+        });
+      }
+    }
+  }
+
+  function createRun({
+    sessionId,
+    providerName,
+    kind = 'chat',
+    inputChars = 0,
+    captureEvents = false,
+    resumedFrom = null,
+  }) {
+    const runId = crypto.randomUUID();
+    const controller = new AbortController();
+    const run = {
+      runId,
+      sessionId,
+      controller,
+      approvals: new Map(),
+      startedAt: Date.now(),
+      provider: providerName,
+      kind,
+      resumedFrom,
+      captureEvents,
+      events: captureEvents ? [] : null,
+      taskId: null,
+      taskIdWaiters: [],
+      lastUsage: null,
+      usage: null,
+      answer: null,
+      error: null,
+      steps: null,
+      status: 'running',
+      endedAt: null,
+      auditedTaskStarts: new Set(),
+      auditedTaskFinishes: new Set(),
+    };
+    run.emit = (ev) => captureRunEvent(run, ev);
+    activeRuns.set(runId, run);
+    statsTracker.startRun(runId, { kind });
+    writeAudit(memory, {
+      type: 'run_start',
+      sessionId,
+      data: {
+        runId,
+        sessionId: sessionId ?? null,
+        provider: providerName,
+        kind,
+        inputChars,
+      },
+    });
+    return run;
+  }
+
+  /** Build an approval requester bound to one run (ownership by runId). */
+  function makeApprovalRequester(run) {
+    return ({ tool, args, risk }) => {
+      if (run.controller.signal.aborted) return Promise.resolve(false);
+      const approvalId = crypto.randomUUID();
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (decision) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          run.controller.signal.removeEventListener('abort', onAbort);
+          run.approvals.delete(approvalId);
+          const approved = decision === 'approve' || decision === true || decision === 'allow';
+          statsTracker.recordApproval(approved ? 'approve' : 'deny');
+          resolve(approved);
+        };
+        const onAbort = () => finish('deny');
+        const timer = setTimeout(() => finish('deny'), approvalTimeoutMs);
+        timer.unref?.();
+        run.approvals.set(approvalId, { tool, args, risk, resolve: finish });
+        run.controller.signal.addEventListener('abort', onAbort, { once: true });
+        run.emit({ type: 'approval_request', approvalId, runId: run.runId, tool, args, risk });
+      });
+    };
+  }
+
+  function recordRunSummary(run) {
+    const summary = {
+      runId: run.runId,
+      taskId: run.taskId ?? null,
+      sessionId: run.sessionId ?? null,
+      kind: run.kind || 'chat',
+      status: run.status,
+      provider: run.provider ?? null,
+      startedAt: run.startedAt,
+      endedAt: run.endedAt ?? null,
+      steps: run.steps ?? null,
+      usage: run.usage ?? run.lastUsage ?? null,
+      answer: run.answer ?? null,
+      error: run.error ?? null,
+      resumedFrom: run.resumedFrom ?? null,
+      ...(run.captureEvents ? { events: Array.isArray(run.events) ? run.events.slice() : [] } : {}),
+    };
+    runSummaries.set(run.runId, summary);
+    while (runSummaries.size > RUN_SUMMARY_LIMIT) {
+      const oldest = runSummaries.keys().next().value;
+      runSummaries.delete(oldest);
+    }
+    return summary;
+  }
+
+  /** Finalize a run exactly once: tracker, audit run_end, summary, active-run cleanup. */
+  function completeRun(run, status, { result = null, error = null } = {}) {
+    if (!run || run._finalized) return null;
+    run._finalized = true;
+    run.status = status;
+    run.endedAt = Date.now();
+    if (result && typeof result === 'object') {
+      if (result.taskId && !run.taskId) setRunTaskId(run, result.taskId);
+      if (result.answer !== undefined) run.answer = result.answer;
+      if (result.steps !== undefined) run.steps = result.steps;
+      const usage = normalizeUsage(result.usage);
+      if (usage) {
+        run.usage = usage;
+        statsTracker.noteUsage(run.runId, usage);
+      }
+    }
+    const usage = normalizeUsage(run.usage) || normalizeUsage(run.lastUsage) || null;
+    run.usage = usage;
+    const durationMs = Math.max(0, run.endedAt - run.startedAt);
+    let errorText = null;
+    if (error) {
+      errorText = redactSecrets(String(error?.message || error)).slice(0, 500);
+      run.error = errorText;
+    }
+    statsTracker.finishRun(run.runId, status, { usage });
+    writeAudit(memory, {
+      type: 'run_end',
+      sessionId: run.sessionId,
+      data: {
+        runId: run.runId,
+        sessionId: run.sessionId ?? null,
+        kind: run.kind || 'chat',
+        status,
+        taskId: run.taskId ?? null,
+        steps: run.steps ?? null,
+        usage,
+        durationMs,
+        provider: run.provider ?? null,
+        ...(errorText ? { error: errorText } : {}),
+        ...(error?.code ? { code: error.code } : {}),
+        ...(run.resumedFrom ? { resumedFrom: run.resumedFrom } : {}),
+      },
+    });
+    for (const pending of run.approvals.values()) {
+      try { pending.resolve('deny'); } catch { /* ignore */ }
+    }
+    run.approvals.clear();
+    activeRuns.delete(run.runId);
+    recordRunSummary(run);
+    return run;
+  }
+
+  function waitForTaskId(run, timeoutMs = 2000) {
+    if (run.taskId) return Promise.resolve(run.taskId);
+    return new Promise((resolve) => {
+      let done = false;
+      const settle = (value) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(value);
+      };
+      const timer = setTimeout(() => settle(null), timeoutMs);
+      timer.unref?.();
+      run.taskIdWaiters.push(settle);
+    });
+  }
+
+  function startBackgroundRun({ input, sessionId, providerName, provider, resumedFrom = null }) {
+    const run = createRun({
+      sessionId,
+      providerName,
+      kind: 'task',
+      inputChars: input.length,
+      captureEvents: true,
+      resumedFrom,
+    });
+    run.emit({
+      type: 'run_start',
+      runId: run.runId,
+      sessionId,
+      provider: providerName,
+      ...(resumedFrom ? { resumedFrom } : {}),
+    });
+    let agent;
+    try {
+      agent = new Agent({
+        memory,
+        provider,
+        registry,
+        skills,
+        config,
+        workspace: config.agent.workspace,
+        onApproval: makeApprovalRequester(run),
+        logger: silent ? { debug() {} } : console,
+      });
+    } catch (err) {
+      completeRun(run, 'failed', { error: err });
+      run.emit({ type: 'error', runId: run.runId, message: redactSecrets(String(err?.message || err)).slice(0, 1000), code: err?.code || 'RUN_ERROR' });
+      return { run };
+    }
+    const onEvent = (ev) => run.emit(ev);
+    let promise;
+    try {
+      if (resumedFrom) {
+        promise = Promise.resolve(agent.resumeTask(resumedFrom, {
+          runId: run.runId,
+          signal: run.controller.signal,
+          onEvent,
+        }));
+      } else if (typeof agent.start === 'function') {
+        const started = agent.start({ runId: run.runId, sessionId, input, signal: run.controller.signal, onEvent });
+        promise = started && typeof started.then === 'function'
+          ? started
+          : (started && started.promise ? started.promise : null);
+        if (!promise) throw new Error('Agent.start 未返回 promise');
+      } else {
+        promise = Promise.resolve(agent.run({ sessionId, input, signal: run.controller.signal, onEvent }));
+      }
+    } catch (err) {
+      promise = Promise.reject(err);
+    }
+    Promise.resolve(promise).then(
+      (result) => {
+        const res = result && typeof result === 'object' ? result : {};
+        run.emit({
+          type: 'done',
+          runId: run.runId,
+          sessionId,
+          taskId: res.taskId ?? run.taskId ?? null,
+          answer: res.answer ?? null,
+          usage: res.usage ?? run.lastUsage ?? null,
+        });
+        completeRun(run, 'completed', { result: res });
+      },
+      (err) => {
+        const aborted = run.controller.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED';
+        if (aborted) {
+          run.emit({ type: 'cancelled', runId: run.runId });
+          completeRun(run, 'cancelled');
+        } else {
+          const message = redactSecrets(String(err?.message || err)).slice(0, 1000);
+          run.emit({ type: 'error', runId: run.runId, message, code: err?.code || 'RUN_ERROR' });
+          completeRun(run, 'failed', { error: err });
+        }
+      },
+    );
+    return { run };
+  }
+
+  function jobList() {
+    try {
+      if (jobManager && typeof jobManager.list === 'function') {
+        const list = jobManager.list();
+        return Array.isArray(list) ? list : [];
+      }
+    } catch { /* ignore */ }
+    return [];
   }
 
   function buildState() {
@@ -376,6 +856,29 @@ export async function startServer(opts = {}) {
         mcpErrors[name] = sanitizeMcpError(message);
       }
     } catch { /* ignore */ }
+    let jobsSummary = { total: 0, running: 0, completed: 0, failed: 0, killed: 0 };
+    try {
+      const items = jobList();
+      jobsSummary = { total: items.length, running: 0, completed: 0, failed: 0, killed: 0 };
+      for (const job of items) {
+        const st = String(job?.status || '');
+        if (st === 'running') jobsSummary.running += 1;
+        else if (st === 'completed') jobsSummary.completed += 1;
+        else if (st === 'failed') jobsSummary.failed += 1;
+        else if (st === 'killed') jobsSummary.killed += 1;
+      }
+    } catch { /* ignore */ }
+    let auditInfo = { total: 0, byType: {} };
+    try { auditInfo = summarizeAudit(fetchAllAudit(memory)); } catch { /* ignore */ }
+    let skillsInfo = [];
+    try {
+      if (skills && typeof skills.list === 'function') {
+        skillsInfo = (skills.list() || []).map((s) => ({
+          name: s?.name || String(s?.name ?? ''),
+          description: s?.description || '',
+        })).filter((s) => s.name);
+      }
+    } catch { /* ignore */ }
     return {
       app: 'spa',
       version: VERSION,
@@ -390,6 +893,10 @@ export async function startServer(opts = {}) {
         servers: Object.keys(mcpManager?.servers || {}),
         errors: mcpErrors,
       },
+      jobs: jobsSummary,
+      audit: auditInfo,
+      skills: skillsInfo,
+      activeRuns: activeRuns.size,
     };
   }
 
@@ -406,6 +913,22 @@ export async function startServer(opts = {}) {
       return sendJson(res, 200, buildState());
     }
 
+    if (pathname === '/api/stats' && method === 'GET') {
+      return sendJson(res, 200, buildStats({ tracker: statsTracker, memory, version: VERSION }));
+    }
+
+    if (pathname === '/api/jobs' && method === 'GET') {
+      return sendJson(res, 200, { jobs: jobList() });
+    }
+
+    if (pathname === '/api/skills' && method === 'GET') {
+      let list = [];
+      try {
+        if (skills && typeof skills.list === 'function') list = skills.list() || [];
+      } catch { list = []; }
+      return sendJson(res, 200, { skills: list });
+    }
+
     // --- Sessions ---
     if (pathname === '/api/sessions' && method === 'GET') {
       return sendJson(res, 200, { sessions: memory.listSessions({ limit: 100 }) });
@@ -416,6 +939,11 @@ export async function startServer(opts = {}) {
       try { model = getProviderConfig(config, config.provider, process.env).model; } catch { model = ''; }
       const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : '新会话';
       const session = memory.createSession({ title, model });
+      writeAudit(memory, {
+        type: 'session_created',
+        sessionId: session.id,
+        data: { sessionId: session.id, title: session.title ?? title, model: session.model ?? model ?? null, source: 'api' },
+      });
       return sendJson(res, 200, { session });
     }
     const sessionMatch = /^\/api\/sessions\/([^/]+)$/.exec(pathname);
@@ -441,6 +969,11 @@ export async function startServer(opts = {}) {
         }
         const deleted = memory.deleteSession(id);
         if (!deleted) throw new HttpError(404, '会话不存在');
+        writeAudit(memory, {
+          type: 'session_deleted',
+          sessionId: id,
+          data: { sessionId: id },
+        });
         return sendJson(res, 200, { ok: true });
       }
       throw new HttpError(405, 'Method not allowed');
@@ -474,17 +1007,14 @@ export async function startServer(opts = {}) {
         created = true;
       }
 
-      const runId = crypto.randomUUID();
-      const controller = new AbortController();
-      const run = {
-        runId,
+      const run = createRun({
         sessionId: session.id,
-        controller,
-        approvals: new Map(),
-        startedAt: Date.now(),
-        provider: providerName,
-      };
-      activeRuns.set(runId, run);
+        providerName,
+        kind: 'chat',
+        inputChars: message.length,
+      });
+      const runId = run.runId;
+      const controller = run.controller;
 
       res.writeHead(200, {
         'content-type': 'text/event-stream; charset=utf-8',
@@ -496,7 +1026,7 @@ export async function startServer(opts = {}) {
       res.flushHeaders?.();
 
       let closed = false;
-      const emit = (event) => {
+      const emitRaw = (event) => {
         if (closed || res.writableEnded || res.destroyed) return;
         try {
           res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -504,6 +1034,11 @@ export async function startServer(opts = {}) {
           /* client went away */
         }
       };
+      run.emit = (event) => {
+        captureRunEvent(run, event);
+        emitRaw(event);
+      };
+      const emit = (event) => run.emit(event);
       const onClose = () => {
         if (!res.writableEnded) {
           abortRun(run);
@@ -521,34 +1056,16 @@ export async function startServer(opts = {}) {
       };
 
       emit({ type: 'run_start', runId, sessionId: session.id, provider: providerName });
-      if (created) emit({ type: 'session', session });
-
-      const requestApproval = ({ tool, args, risk }) => {
-        if (controller.signal.aborted) return Promise.resolve(false);
-        const approvalId = crypto.randomUUID();
-        return new Promise((resolve) => {
-          let settled = false;
-          const finish = (decision) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            controller.signal.removeEventListener('abort', onAbort);
-            run.approvals.delete(approvalId);
-            resolve(decision === 'approve');
-          };
-          const onAbort = () => finish('deny');
-          const timer = setTimeout(() => finish('deny'), approvalTimeoutMs);
-          timer.unref?.();
-          run.approvals.set(approvalId, {
-            tool,
-            args,
-            risk,
-            resolve: finish,
-          });
-          controller.signal.addEventListener('abort', onAbort, { once: true });
-          emit({ type: 'approval_request', approvalId, tool, args, risk });
+      if (created) {
+        writeAudit(memory, {
+          type: 'session_created',
+          sessionId: session.id,
+          data: { sessionId: session.id, title: session.title ?? '', model: session.model ?? provider.model ?? null, source: 'chat' },
         });
-      };
+        emit({ type: 'session', session });
+      }
+
+      const requestApproval = makeApprovalRequester(run);
 
       try {
         const agent = new Agent({
@@ -581,6 +1098,7 @@ export async function startServer(opts = {}) {
             },
           });
         } catch { /* best effort */ }
+        completeRun(run, 'completed', { result });
         emit({
           type: 'done',
           sessionId: session.id,
@@ -592,11 +1110,13 @@ export async function startServer(opts = {}) {
         });
       } catch (err) {
         if (controller.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED') {
+          completeRun(run, 'cancelled');
           emit({ type: 'cancelled', runId });
         } else {
           try {
             memory.audit({ sessionId: session.id, type: 'run_error', data: { runId, message: redactSecrets(String(err?.message || err).slice(0, 500)) } });
           } catch { /* ignore */ }
+          completeRun(run, 'failed', { error: err });
           emit({ type: 'error', message: redactSecrets(err?.message || String(err)).slice(0, 1000), code: err?.code || 'RUN_ERROR' });
         }
       } finally {
@@ -606,6 +1126,130 @@ export async function startServer(opts = {}) {
         }
       }
       return;
+    }
+
+    // --- Tasks (background runs) ---
+    if (pathname === '/api/tasks' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const rawInput = typeof body.input === 'string'
+        ? body.input
+        : (typeof body.message === 'string' ? body.message : '');
+      const input = rawInput.trim();
+      if (!input) throw new HttpError(400, 'input 不能为空');
+      if (input.length > 100000) throw new HttpError(400, '输入过长');
+      if (closing) throw new HttpError(503, '服务正在关闭');
+      let providerName = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : config.provider;
+      let provider;
+      try {
+        provider = resolveProvider(providerName);
+      } catch (err) {
+        if (err instanceof ConfigError) throw new HttpError(400, err.message);
+        throw err;
+      }
+      providerName = provider.name || providerName;
+      let session;
+      if (body.sessionId) {
+        session = memory.getSession(String(body.sessionId));
+        if (!session) throw new HttpError(404, '会话不存在');
+      } else {
+        session = memory.createSession({ title: deriveTitle(input), model: provider.model || '' });
+        writeAudit(memory, {
+          type: 'session_created',
+          sessionId: session.id,
+          data: { sessionId: session.id, title: session.title ?? '', model: session.model ?? provider.model ?? null, source: 'task' },
+        });
+      }
+      const { run } = startBackgroundRun({ input, sessionId: session.id, providerName, provider });
+      const taskId = await waitForTaskId(run, 2000);
+      return sendJson(res, 202, {
+        taskId: taskId ?? run.taskId ?? null,
+        sessionId: session.id,
+        runId: run.runId,
+        status: 'running',
+      });
+    }
+    if (pathname === '/api/tasks' && method === 'GET') {
+      const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+      const sessionId = url.searchParams.get('sessionId') || null;
+      const status = url.searchParams.get('status') || null;
+      let tasks = [];
+      if (typeof memory.listTasks === 'function') {
+        tasks = memory.listTasks({
+          limit,
+          ...(sessionId ? { sessionId } : {}),
+          ...(status ? { status } : {}),
+        }) || [];
+      }
+      return sendJson(res, 200, { tasks: Array.isArray(tasks) ? tasks : [] });
+    }
+    const taskResumeMatch = /^\/api\/tasks\/([^/]+)\/resume$/.exec(pathname);
+    if (taskResumeMatch && method === 'POST') {
+      const originalId = decodeParam(taskResumeMatch[1]);
+      const task = typeof memory.getTask === 'function' ? memory.getTask(originalId) : null;
+      if (!task) throw new HttpError(404, '任务不存在');
+      if (!task.sessionId || !memory.getSession(task.sessionId)) {
+        throw new HttpError(409, '任务所属会话已不存在，无法恢复');
+      }
+      if (closing) throw new HttpError(503, '服务正在关闭');
+      const body = await readJsonBody(req);
+      let providerName = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : config.provider;
+      let provider;
+      try {
+        provider = resolveProvider(providerName);
+      } catch (err) {
+        if (err instanceof ConfigError) throw new HttpError(400, err.message);
+        throw err;
+      }
+      providerName = provider.name || providerName;
+      const { run } = startBackgroundRun({
+        input: typeof task.goal === 'string' && task.goal ? task.goal : originalId,
+        sessionId: task.sessionId,
+        providerName,
+        provider,
+        resumedFrom: originalId,
+      });
+      const newTaskId = await waitForTaskId(run, 2000);
+      return sendJson(res, 202, {
+        taskId: newTaskId ?? run.taskId ?? originalId,
+        resumedFrom: originalId,
+        sessionId: task.sessionId,
+        runId: run.runId,
+        status: 'running',
+      });
+    }
+    const taskMatch = /^\/api\/tasks\/([^/]+)$/.exec(pathname);
+    if (taskMatch && method === 'GET') {
+      const id = decodeParam(taskMatch[1]);
+      const task = typeof memory.getTask === 'function' ? memory.getTask(id) : null;
+      if (!task) throw new HttpError(404, '任务不存在');
+      const runs = [];
+      for (const run of activeRuns.values()) {
+        if ((run.taskId === id || run.resumedFrom === id) && !runs.some((r) => r.runId === run.runId)) {
+          runs.push({
+            runId: run.runId,
+            taskId: run.taskId ?? null,
+            sessionId: run.sessionId ?? null,
+            kind: run.kind || 'task',
+            status: run.status,
+            provider: run.provider ?? null,
+            startedAt: run.startedAt,
+            endedAt: run.endedAt ?? null,
+            steps: run.steps ?? null,
+            usage: run.usage ?? run.lastUsage ?? null,
+            answer: run.answer ?? null,
+            error: run.error ?? null,
+            resumedFrom: run.resumedFrom ?? null,
+            events: run.captureEvents && Array.isArray(run.events) ? run.events.slice() : [],
+          });
+        }
+      }
+      for (const summary of runSummaries.values()) {
+        if ((summary.taskId === id || summary.resumedFrom === id) && !runs.some((r) => r.runId === summary.runId)) {
+          runs.push(summary);
+        }
+      }
+      runs.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+      return sendJson(res, 200, { task, runs, run: runs[0] || null });
     }
 
     if (pathname === '/api/cancel' && method === 'POST') {
@@ -640,10 +1284,52 @@ export async function startServer(opts = {}) {
       const limit = parseLimit(url.searchParams.get('limit'), 50);
       const kind = url.searchParams.get('kind') || null;
       const status = url.searchParams.get('status') || null;
-      const memories = q
-        ? await memory.searchMemories(q, { k: limit, ...(kind ? { kind } : {}), ...(status ? { status } : {}) })
-        : memory.listMemories({ limit, ...(kind ? { kind } : {}), ...(status ? { status } : {}) });
-      return sendJson(res, 200, { memories });
+      const asOf = url.searchParams.get('asOf') || null;
+      const cursor = url.searchParams.get('cursor') || null;
+      if (q) {
+        if (typeof memory.searchMemoriesPage === 'function') {
+          const page = await memory.searchMemoriesPage(q, {
+            k: limit,
+            ...(kind ? { kind } : {}),
+            ...(status ? { status } : {}),
+            ...(asOf ? { asOf } : {}),
+            ...(cursor ? { cursor } : {}),
+          });
+          const items = Array.isArray(page) ? page : (Array.isArray(page?.items) ? page.items : []);
+          return sendJson(res, 200, {
+            memories: items,
+            nextCursor: (!Array.isArray(page) && page?.nextCursor) ? page.nextCursor : null,
+            linkedIds: (!Array.isArray(page) && Array.isArray(page?.linkedIds)) ? page.linkedIds : [],
+          });
+        }
+        const memories = await memory.searchMemories(q, {
+          k: limit,
+          ...(kind ? { kind } : {}),
+          ...(status ? { status } : {}),
+          ...(asOf ? { asOf } : {}),
+        });
+        return sendJson(res, 200, {
+          memories: Array.isArray(memories) ? memories : [],
+          nextCursor: null,
+          linkedIds: [],
+        });
+      }
+      const offset = cursor ? (parseCursorOffset(cursor) ?? 0) : 0;
+      const fetchLimit = Math.min(limit + 1, 201);
+      const rows = memory.listMemories({
+        limit: fetchLimit,
+        ...(kind ? { kind } : {}),
+        ...(status ? { status } : {}),
+        ...(asOf ? { asOf } : {}),
+        ...(offset ? { offset } : {}),
+      });
+      const list = Array.isArray(rows) ? rows : [];
+      const hasMore = list.length > limit;
+      const memories = hasMore ? list.slice(0, limit) : list;
+      const nextCursor = hasMore
+        ? encodeOffsetCursor({ offset: offset + limit, query: null, kind, asOf })
+        : null;
+      return sendJson(res, 200, { memories, nextCursor, linkedIds: [] });
     }
     if (pathname === '/api/memories' && method === 'POST') {
       const body = await readJsonBody(req);
@@ -690,7 +1376,31 @@ export async function startServer(opts = {}) {
 
     // --- Profile ---
     if (pathname === '/api/profile' && method === 'GET') {
-      return sendJson(res, 200, { profile: memory.listProfile() });
+      const blockRaw = url.searchParams.get('block');
+      const block = typeof blockRaw === 'string' && blockRaw.trim() ? blockRaw.trim() : null;
+      if (block && !PROFILE_BLOCKS.has(block)) throw new HttpError(400, 'block 无效');
+      let profile;
+      if (typeof memory.listProfile !== 'function') {
+        profile = [];
+      } else if (block) {
+        try {
+          profile = memory.listProfile({ block });
+        } catch {
+          profile = memory.listProfile();
+        }
+        if (!Array.isArray(profile)) profile = [];
+        const hasBlockField = profile.some((p) => p && typeof p === 'object'
+          && Object.prototype.hasOwnProperty.call(p, 'block'));
+        if (!hasBlockField) {
+          // Legacy store without block support: every entry is treated as 'human'.
+          profile = block === 'human' ? profile : [];
+        } else {
+          profile = profile.filter((p) => (p.block || 'human') === block);
+        }
+      } else {
+        profile = memory.listProfile() || [];
+      }
+      return sendJson(res, 200, { profile: Array.isArray(profile) ? profile : [] });
     }
     if (pathname === '/api/profile' && method === 'PUT') {
       const body = await readJsonBody(req);
@@ -703,7 +1413,15 @@ export async function startServer(opts = {}) {
         if (!Number.isFinite(importance)) throw new HttpError(400, 'importance 必须是数字');
         importance = Math.min(1, Math.max(0, importance));
       }
-      const entry = memory.setProfile(key, value, importance !== undefined ? { importance } : undefined);
+      let block;
+      if (body.block !== undefined && body.block !== null && String(body.block).trim() !== '') {
+        block = String(body.block).trim();
+        if (!PROFILE_BLOCKS.has(block)) throw new HttpError(400, 'block 无效');
+      }
+      const setOpts = {};
+      if (importance !== undefined) setOpts.importance = importance;
+      if (block) setOpts.block = block;
+      const entry = memory.setProfile(key, value, Object.keys(setOpts).length ? setOpts : undefined);
       return sendJson(res, 200, { entry: entry ?? null });
     }
     const profMatch = /^\/api\/profile\/([^/]+)$/.exec(pathname);
@@ -719,13 +1437,40 @@ export async function startServer(opts = {}) {
     }
     if (pathname === '/api/audit' && method === 'GET') {
       const limit = parseLimit(url.searchParams.get('limit'), 100, 500);
+      const offsetRaw = Number(url.searchParams.get('offset'));
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
       const sessionId = url.searchParams.get('sessionId') || null;
-      const entries = memory.listAudit({ limit, ...(sessionId ? { sessionId } : {}) });
-      return sendJson(res, 200, { entries });
+      const types = url.searchParams.getAll('type').filter((t) => t && t.trim());
+      const since = url.searchParams.get('since') || null;
+      const { entries, total } = queryAudit(memory, {
+        limit,
+        offset,
+        sessionId,
+        since,
+        type: types.length ? types : null,
+      });
+      return sendJson(res, 200, { entries, total });
     }
 
     throw new HttpError(404, '接口不存在');
   }
+
+  // --- Audit retention: prune once at startup and hourly (timer unref'd) -----------
+  function runAuditPrune() {
+    if (!memory || typeof memory.pruneAudit !== 'function') return null;
+    try {
+      const maxEntries = Number(config.audit?.maxEntries) > 0 ? Math.floor(Number(config.audit.maxEntries)) : 5000;
+      const retentionDays = Number(config.audit?.retentionDays) > 0 ? Number(config.audit.retentionDays) : 30;
+      const result = memory.pruneAudit({ maxEntries, retentionDays });
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+      return result;
+    } catch {
+      return null;
+    }
+  }
+  runAuditPrune();
+  const auditPruneTimer = setInterval(runAuditPrune, 60 * 60 * 1000);
+  auditPruneTimer.unref?.();
 
   const server = http.createServer((req, res) => {
     (async () => {
@@ -809,6 +1554,9 @@ export async function startServer(opts = {}) {
           res.writeHead(204);
           return res.end();
         }
+        if (pathname === '/m' || pathname.startsWith('/m/')) {
+          return serveMobile(req, res, pathname, mobileDir);
+        }
         return serveStatic(req, res, pathname);
       }
       return sendText(res, 405, 'Method not allowed');
@@ -850,6 +1598,8 @@ export async function startServer(opts = {}) {
     server.once('listening', onListening);
     server.listen(desiredPort, host);
   }).catch(async (err) => {
+    clearInterval(auditPruneTimer);
+    closeJobs();
     try { await mcpManager?.closeAll(); } catch { /* ignore */ }
     try { memory.close(); } catch { /* ignore */ }
     if (err?.code === 'EADDRINUSE') {
@@ -876,6 +1626,7 @@ export async function startServer(opts = {}) {
     if (closePromise) return closePromise;
     closePromise = (async () => {
       closing = true;
+      clearInterval(auditPruneTimer);
       for (const run of activeRuns.values()) abortRun(run);
       await new Promise((resolve) => {
         const timer = setTimeout(() => {
@@ -889,6 +1640,7 @@ export async function startServer(opts = {}) {
         });
         try { server.closeIdleConnections?.(); } catch { /* ignore */ }
       });
+      closeJobs();
       try { await mcpManager?.closeAll(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
     })();

@@ -2,6 +2,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  DEFAULT_BLOCK_LIMITS,
+  PROFILE_BLOCKS,
+  isValidBlock,
+  normalizeBlock,
+  resolveLayersConfig,
+} from './layers.js';
 
 const VALID_ROLES = new Set(['user', 'assistant', 'tool', 'system']);
 const VALID_KINDS = new Set(['fact', 'preference', 'profile', 'event', 'procedure', 'insight', 'document']);
@@ -279,7 +286,8 @@ export class MemoryStore {
         conflictWith TEXT,
         conflictReason TEXT,
         reviewedAt TEXT,
-        reviewedBy TEXT
+        reviewedBy TEXT,
+        supersededReason TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind, updatedAt);
       CREATE TABLE IF NOT EXISTS memory_links (
@@ -294,6 +302,7 @@ export class MemoryStore {
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
         importance REAL NOT NULL DEFAULT 0.7,
+        block TEXT NOT NULL DEFAULT 'human',
         updatedAt TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS audit (
@@ -315,6 +324,7 @@ export class MemoryStore {
         answer TEXT,
         error TEXT,
         resumedFrom TEXT,
+        lastProgressAt TEXT,
         createdAt TEXT NOT NULL,
         updatedAt TEXT NOT NULL,
         finishedAt TEXT
@@ -336,9 +346,18 @@ export class MemoryStore {
       ['conflictReason', 'TEXT'],
       ['reviewedAt', 'TEXT'],
       ['reviewedBy', 'TEXT'],
+      ['supersededReason', 'TEXT'],
     ];
     for (const [name, ddl] of additions) {
       if (!columns.has(name)) this.db.exec(`ALTER TABLE memories ADD COLUMN ${name} ${ddl}`);
+    }
+    const profileColumns = new Set(this.db.prepare('PRAGMA table_info(profile)').all().map((c) => c.name));
+    if (!profileColumns.has('block')) {
+      this.db.exec("ALTER TABLE profile ADD COLUMN block TEXT NOT NULL DEFAULT 'human'");
+    }
+    const taskColumns = new Set(this.db.prepare('PRAGMA table_info(agent_tasks)').all().map((c) => c.name));
+    if (!taskColumns.has('lastProgressAt')) {
+      this.db.exec('ALTER TABLE agent_tasks ADD COLUMN lastProgressAt TEXT');
     }
   }
 
@@ -462,6 +481,7 @@ export class MemoryStore {
       conflictReason: row.conflictReason ?? null,
       reviewedAt: row.reviewedAt ?? null,
       reviewedBy: row.reviewedBy ?? null,
+      supersededReason: row.supersededReason ?? null,
     };
   }
 
@@ -478,6 +498,7 @@ export class MemoryStore {
       answer: row.answer ?? null,
       error: row.error ?? null,
       resumedFrom: row.resumedFrom ?? null,
+      lastProgressAt: row.lastProgressAt ?? null,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
       finishedAt: row.finishedAt ?? null,
@@ -671,8 +692,8 @@ export class MemoryStore {
     const rowid = this._tx(() => {
       const info = this.db.prepare(`INSERT INTO memories
         (id, content, kind, importance, source, tags, sessionId, embedding, createdAt, updatedAt, lastAccessedAt, accessCount, supersededBy,
-         status, confidence, scope, validFrom, validTo, conflictWith, conflictReason, reviewedAt, reviewedBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`)
+         status, confidence, scope, validFrom, validTo, conflictWith, conflictReason, reviewedAt, reviewedBy, supersededReason)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)`)
         .run(id, text, k, imp, src, JSON.stringify(tagList), sid, JSON.stringify(vec), ts, ts,
           st, conf, sc, from, to);
       const rid = Number(info.lastInsertRowid);
@@ -711,6 +732,7 @@ export class MemoryStore {
     validFrom = null,
     validTo = null,
     conflictWith = null,
+    reason = null,
   } = {}) {
     this._ensureOpen();
     const text = typeof content === 'string' ? content.trim() : '';
@@ -765,9 +787,11 @@ export class MemoryStore {
       if (sim >= this.conflictThreshold && sim < this.dedupeThreshold) conflicts.set(row.id, `similarity=${sim.toFixed(2)}`);
     }
     const conflictIds = [...conflicts.keys()];
-    const conflictReason = conflictIds.length
-      ? `可能与 ${conflictIds.length} 条既有记忆重复或冲突，请确认哪条仍有效`
-      : null;
+    const explicitReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : null;
+    const conflictReason = explicitReason
+      || (conflictIds.length
+        ? `可能与 ${conflictIds.length} 条既有记忆重复或冲突，请确认哪条仍有效`
+        : null);
     const result = await this.addMemory({
       content: text,
       kind: k,
@@ -797,7 +821,7 @@ export class MemoryStore {
   }
 
   /** Approve a pending memory; optional replaceIds supersede old conflicting rows. */
-  approveMemory(id, { replaceIds = [], reviewedBy = 'user' } = {}) {
+  approveMemory(id, { replaceIds = [], reviewedBy = 'user', reason = '' } = {}) {
     this._ensureOpen();
     const existing = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
     if (!existing) return null;
@@ -811,7 +835,9 @@ export class MemoryStore {
         if (typeof oldId !== 'string' || oldId === id) continue;
         const old = this.db.prepare('SELECT id FROM memories WHERE id = ?').get(oldId);
         if (!old) continue;
-        this.db.prepare('UPDATE memories SET supersededBy = ?, updatedAt = ? WHERE id = ?').run(id, ts, oldId);
+        const why = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : `replaced by ${id}`;
+        this.db.prepare('UPDATE memories SET supersededBy = ?, supersededReason = ?, updatedAt = ? WHERE id = ?')
+          .run(id, why, ts, oldId);
       }
       this.db.prepare(`UPDATE memories SET status = 'active', reviewedAt = ?, reviewedBy = ?, updatedAt = ? WHERE id = ?`)
         .run(ts, String(reviewedBy || 'user').slice(0, 80), ts, id);
@@ -858,6 +884,10 @@ export class MemoryStore {
       : (existing.scope || 'global');
     const validFrom = patch.validFrom === undefined ? existing.validFrom : (patch.validFrom || null);
     const validTo = patch.validTo === undefined ? existing.validTo : (patch.validTo || null);
+    const supersededBy = patch.supersededBy === undefined ? existing.supersededBy : (patch.supersededBy || null);
+    const supersededReason = patch.supersededReason === undefined
+      ? (existing.supersededReason ?? null)
+      : (patch.supersededReason || null);
     const ts = nowIso();
     this._tx(() => {
       if (content !== existing.content) {
@@ -865,12 +895,14 @@ export class MemoryStore {
         // with the injected embedder asynchronously if one is available.
         const lexicalVec = this._embedFallback(content);
         this._updateFts(existing.rowid, content, tags);
-        this.db.prepare(`UPDATE memories SET content = ?, importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?, embedding = ?, updatedAt = ? WHERE id = ?`)
-          .run(content, importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, JSON.stringify(lexicalVec), ts, id);
+        this.db.prepare(`UPDATE memories SET content = ?, importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?,
+          supersededBy = ?, supersededReason = ?, embedding = ?, updatedAt = ? WHERE id = ?`)
+          .run(content, importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, supersededBy, supersededReason, JSON.stringify(lexicalVec), ts, id);
       } else {
         this._updateFts(existing.rowid, content, tags);
-        this.db.prepare('UPDATE memories SET importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?, updatedAt = ? WHERE id = ?')
-          .run(importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, ts, id);
+        this.db.prepare(`UPDATE memories SET importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?,
+          supersededBy = ?, supersededReason = ?, updatedAt = ? WHERE id = ?`)
+          .run(importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, supersededBy, supersededReason, ts, id);
       }
     });
     if (content !== existing.content && this.embedder) {
@@ -899,7 +931,7 @@ export class MemoryStore {
     return true;
   }
 
-  _selectMemoryRows({ kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
+  _selectMemoryRows({ kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null, asOf = null } = {}) {
     const clauses = [];
     const params = [];
     if (!includeSuperseded) clauses.push('supersededBy IS NULL');
@@ -907,9 +939,14 @@ export class MemoryStore {
       clauses.push('status = ?');
       params.push(VALID_STATUSES.has(status) ? status : 'active');
     }
+    const at = typeof asOf === 'string' && asOf.trim() ? asOf.trim() : null;
+    if (at) {
+      clauses.push('(validFrom IS NULL OR validFrom <= ?)');
+      params.push(at);
+    }
     if (!includeExpired) {
       clauses.push('(validTo IS NULL OR validTo > ?)');
-      params.push(nowIso());
+      params.push(at || nowIso());
     }
     if (scope) {
       clauses.push('scope = ?');
@@ -923,7 +960,7 @@ export class MemoryStore {
     return this.db.prepare(`SELECT * FROM memories ${where} ORDER BY updatedAt DESC, id ASC`).all(...params);
   }
 
-  listMemories({ limit = 50, offset = 0, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
+  listMemories({ limit = 50, offset = 0, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null, asOf = null } = {}) {
     this._ensureOpen();
     const max = Math.max(0, toInt(limit, 50));
     const skip = Math.max(0, toInt(offset, 0));
@@ -935,9 +972,14 @@ export class MemoryStore {
       clauses.push('status = ?');
       params.push(VALID_STATUSES.has(status) ? status : 'active');
     }
+    const at = typeof asOf === 'string' && asOf.trim() ? asOf.trim() : null;
+    if (at) {
+      clauses.push('(validFrom IS NULL OR validFrom <= ?)');
+      params.push(at);
+    }
     if (!includeExpired) {
       clauses.push('(validTo IS NULL OR validTo > ?)');
-      params.push(nowIso());
+      params.push(at || nowIso());
     }
     if (scope) {
       clauses.push('scope = ?');
@@ -1000,11 +1042,8 @@ export class MemoryStore {
     return candidates;
   }
 
-  async searchMemories(query, { k = 6, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
-    this._ensureOpen();
-    const limit = Math.max(0, toInt(k, 6));
-    if (!limit) return [];
-    const rows = this._selectMemoryRows({ kind, includeSuperseded, status, includeExpired, scope });
+  async _searchScored(query, { kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null, asOf = null } = {}) {
+    const rows = this._selectMemoryRows({ kind, includeSuperseded, status, includeExpired, scope, asOf });
     if (!rows.length) return [];
     const q = typeof query === 'string' ? query.trim() : '';
     const qEmb = q ? await this._embedOne(q) : null;
@@ -1032,14 +1071,110 @@ export class MemoryStore {
       });
     }
     scored.sort((a, b) => b.score - a.score || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    return scored;
+  }
+
+  async searchMemories(query, { k = 6, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null, asOf = null } = {}) {
+    this._ensureOpen();
+    const limit = Math.max(0, toInt(k, 6));
+    if (!limit) return [];
+    const scored = await this._searchScored(query, { kind, includeSuperseded, status, includeExpired, scope, asOf });
     return scored.slice(0, limit);
   }
 
-  supersedeMemory(oldId, newId) {
+  /**
+   * Paginated search. The first page returns the top `k` hits; `cursor` pages through the
+   * full ranked list (at most 100 rows per page). `linkedIds` holds one-hop linked memory
+   * ids not already present in `items`.
+   */
+  async searchMemoriesPage(query, {
+    k = 6,
+    pageSize = 100,
+    kind = null,
+    includeSuperseded = false,
+    status = 'active',
+    includeExpired = false,
+    scope = null,
+    asOf = null,
+    cursor = null,
+    linkedDepth = 1,
+  } = {}) {
     this._ensureOpen();
-    if (!this.getMemory(oldId) || !this.getMemory(newId)) return false;
-    const info = this.db.prepare('UPDATE memories SET supersededBy = ?, updatedAt = ? WHERE id = ?')
-      .run(newId, nowIso(), oldId);
+    const q = typeof query === 'string' ? query.trim() : '';
+    const limit = Math.max(0, toInt(k, 6));
+    const maxPage = Math.max(1, Math.min(100, toInt(pageSize, 100)));
+    if (!limit) return { items: [], nextCursor: null, linkedIds: [] };
+    const at = typeof asOf === 'string' && asOf.trim() ? asOf.trim() : null;
+    let offset = 0;
+    if (typeof cursor === 'number' && Number.isInteger(cursor) && cursor >= 0) {
+      offset = cursor;
+    } else if (typeof cursor === 'string' && cursor) {
+      if (/^\d+$/.test(cursor)) {
+        offset = Number(cursor);
+      } else {
+        try {
+          const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+          const sameShape = decoded && typeof decoded === 'object'
+            && (decoded.query ?? '') === q
+            && (decoded.kind ?? null) === kind
+            && (decoded.asOf ?? null) === at;
+          if (sameShape && Number.isInteger(decoded.offset) && decoded.offset >= 0) offset = decoded.offset;
+        } catch {
+          offset = 0;
+        }
+      }
+    }
+    const scored = await this._searchScored(q, { kind, includeSuperseded, status, includeExpired, scope, asOf });
+    let items;
+    let nextCursor = null;
+    if (offset === 0) {
+      const take = Math.min(limit, maxPage);
+      items = scored.slice(0, take);
+      if (scored.length > take) {
+        nextCursor = Buffer.from(JSON.stringify({ offset: take, query: q, kind, asOf: at })).toString('base64url');
+      }
+    } else {
+      items = scored.slice(offset, offset + maxPage);
+      if (offset + maxPage < scored.length) {
+        nextCursor = Buffer.from(JSON.stringify({ offset: offset + maxPage, query: q, kind, asOf: at })).toString('base64url');
+      }
+    }
+    const itemIds = new Set(items.map((it) => it.id));
+    const linked = [];
+    const seen = new Set();
+    const depth = Math.max(1, toInt(linkedDepth, 1));
+    for (const it of items) {
+      for (const rel of this.getLinkedMemories(it.id, { depth, limit: 50 })) {
+        if (itemIds.has(rel.id) || seen.has(rel.id)) continue;
+        seen.add(rel.id);
+        linked.push(rel.id);
+      }
+    }
+    return { items, nextCursor, linkedIds: linked };
+  }
+
+  getMemoriesByIds(ids) {
+    this._ensureOpen();
+    const list = Array.isArray(ids) ? ids : (typeof ids === 'string' ? [ids] : []);
+    const stmt = this.db.prepare('SELECT * FROM memories WHERE id = ?');
+    const out = [];
+    const seen = new Set();
+    for (const id of list) {
+      if (typeof id !== 'string' || seen.has(id)) continue;
+      seen.add(id);
+      const row = stmt.get(id);
+      if (row) out.push(this._mapMemory(row));
+    }
+    return out;
+  }
+
+  supersedeMemory(oldId, newId, reason = '') {
+    this._ensureOpen();
+    if (!this.getMemory(oldId)) return false;
+    if (newId !== null && newId !== undefined && !this.getMemory(newId)) return false;
+    const why = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : (newId ? `superseded by ${newId}` : 'invalidated');
+    const info = this.db.prepare('UPDATE memories SET supersededBy = ?, supersededReason = ?, updatedAt = ? WHERE id = ?')
+      .run(newId ?? null, why, nowIso(), oldId);
     return Number(info.changes) > 0;
   }
 
@@ -1078,7 +1213,17 @@ export class MemoryStore {
       rejected: Number(rejected?.n) || 0,
       byKind,
       profileEntries: Number(profile?.n) || 0,
+      profileBlocks: this.getProfileStats().blocks,
+      layers: this._layersConfig(),
     };
+  }
+
+  getMemoryStats() {
+    return this.memoryStats();
+  }
+
+  _layersConfig() {
+    return resolveLayersConfig(this.config || {});
   }
 
   linkMemories(fromId, toId, relation = 'similar', weight = 1) {
@@ -1135,19 +1280,33 @@ export class MemoryStore {
 
   // --- Profile -------------------------------------------------------------
 
-  listProfile() {
-    this._ensureOpen();
-    return this.db.prepare('SELECT * FROM profile ORDER BY importance DESC, updatedAt DESC, key ASC')
-      .all()
-      .map((row) => ({
-        key: row.key,
-        value: row.value,
-        importance: clamp01(row.importance),
-        updatedAt: row.updatedAt,
-      }));
+  _mapProfile(row) {
+    return {
+      key: row.key,
+      value: row.value,
+      importance: clamp01(row.importance),
+      block: normalizeBlock(row.block),
+      updatedAt: row.updatedAt,
+    };
   }
 
-  setProfile(key, value, { importance = 0.7 } = {}) {
+  listProfile({ block = null, limit = null } = {}) {
+    this._ensureOpen();
+    let rows = this.db.prepare('SELECT * FROM profile ORDER BY importance DESC, updatedAt DESC, key ASC')
+      .all()
+      .map((row) => this._mapProfile(row));
+    if (block !== null && block !== undefined) {
+      const target = normalizeBlock(block);
+      rows = rows.filter((p) => p.block === target);
+    }
+    if (limit !== null && limit !== undefined) {
+      const max = Math.max(0, toInt(limit, rows.length));
+      rows = rows.slice(0, max);
+    }
+    return rows;
+  }
+
+  setProfile(key, value, { importance = 0.7, block = null } = {}) {
     this._ensureOpen();
     const k = typeof key === 'string' ? key.trim() : '';
     if (!k) return null;
@@ -1156,12 +1315,43 @@ export class MemoryStore {
       this.deleteProfile(k);
       return null;
     }
+    const existing = this.db.prepare('SELECT block FROM profile WHERE key = ?').get(k);
+    const resolvedBlock = isValidBlock(block) ? block : normalizeBlock(existing?.block);
     const imp = clamp01(importance);
     const ts = nowIso();
-    this.db.prepare(`INSERT INTO profile (key, value, importance, updatedAt) VALUES (?, ?, ?, ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value, importance = excluded.importance, updatedAt = excluded.updatedAt`)
-      .run(k, v, imp, ts);
+    this.db.prepare(`INSERT INTO profile (key, value, importance, block, updatedAt) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, importance = excluded.importance, block = excluded.block, updatedAt = excluded.updatedAt`)
+      .run(k, v, imp, resolvedBlock, ts);
     return this.listProfile().find((p) => p.key === k) || null;
+  }
+
+  profilePatch({ block = 'human', set = {}, remove = [] } = {}) {
+    this._ensureOpen();
+    const target = normalizeBlock(block);
+    const updated = [];
+    const removed = [];
+    if (set && typeof set === 'object' && !Array.isArray(set)) {
+      for (const [key, raw] of Object.entries(set)) {
+        const k = typeof key === 'string' ? key.trim() : '';
+        if (!k) continue;
+        const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw.value : raw;
+        const importance = raw && typeof raw === 'object' && raw.importance !== undefined ? raw.importance : undefined;
+        const v = value === undefined || value === null ? '' : String(value);
+        if (!v.trim()) {
+          if (this.deleteProfile(k)) removed.push(k);
+          continue;
+        }
+        const entry = this.setProfile(k, v, { block: target, ...(importance !== undefined ? { importance } : {}) });
+        if (entry) updated.push(k);
+      }
+    }
+    const removeList = Array.isArray(remove) ? remove : (typeof remove === 'string' && remove ? [remove] : []);
+    for (const key of removeList) {
+      const k = typeof key === 'string' ? key.trim() : '';
+      if (!k) continue;
+      if (this.deleteProfile(k)) removed.push(k);
+    }
+    return { block: target, updated, removed };
   }
 
   deleteProfile(key) {
@@ -1170,27 +1360,89 @@ export class MemoryStore {
     return Number(info.changes) > 0;
   }
 
-  getProfileText(limitChars = 4000) {
+  _profileBlocksConfig() {
+    const cfg = this._layersConfig();
+    return {
+      enabled: cfg.enabled,
+      limits: { ...DEFAULT_BLOCK_LIMITS, ...cfg.blocks },
+    };
+  }
+
+  _profileBlockLines(entries) {
+    return entries.map((p) => `${p.key}: ${p.value}`).join('\n');
+  }
+
+  getProfileStats() {
+    this._ensureOpen();
+    const cfg = this._profileBlocksConfig();
+    const entries = this.listProfile();
+    const blocks = {};
+    let totalEntries = 0;
+    let totalChars = 0;
+    for (const name of PROFILE_BLOCKS) {
+      const own = entries.filter((p) => p.block === name);
+      const chars = [...this._profileBlockLines(own)].length;
+      blocks[name] = {
+        entries: own.length,
+        chars,
+        maxChars: cfg.limits[name],
+      };
+      totalEntries += own.length;
+      totalChars += chars;
+    }
+    return { blocks, totalEntries, totalChars };
+  }
+
+  getProfileText(limitChars = 4000, { blocks = null } = {}) {
     this._ensureOpen();
     const max = Math.max(0, toInt(limitChars, 4000));
     if (!max) return '';
-    const lines = this.listProfile().map((p) => `${p.key}: ${p.value}`);
-    const text = lines.join('\n');
+    const cfg = this._profileBlocksConfig();
+    const entries = this.listProfile();
+    const requestedBlocks = Array.isArray(blocks) && blocks.length ? blocks : null;
+    // Backward compatibility: a legacy profile that only ever used the default 'human'
+    // block keeps the flat "key: value" rendering used by older prompts and tests.
+    // Layered <core_memory block="..."> output starts once any other block is populated
+    // or the caller explicitly selects blocks.
+    const hasNonHuman = entries.some((p) => p.block !== 'human');
+    if (!cfg.enabled || (!hasNonHuman && !requestedBlocks)) {
+      const text = this._profileBlockLines(entries);
+      return [...text].length > max ? [...text].slice(0, max).join('').trimEnd() : text;
+    }
+    let names = PROFILE_BLOCKS;
+    if (requestedBlocks) {
+      names = requestedBlocks.filter((b) => PROFILE_BLOCKS.includes(b));
+    }
+    const sections = [];
+    for (const name of names) {
+      const own = entries.filter((p) => p.block === name);
+      if (!own.length) continue;
+      const lineText = this._profileBlockLines(own);
+      const cap = Math.max(0, cfg.limits[name]);
+      const chars = [...lineText];
+      const clipped = chars.length > cap ? chars.slice(0, cap).join('').trimEnd() : lineText;
+      if (!clipped) continue;
+      sections.push(`<core_memory block="${name}">\n${clipped}\n</core_memory>`);
+    }
+    const text = sections.join('\n');
     return [...text].length > max ? [...text].slice(0, max).join('').trimEnd() : text;
   }
 
   // --- Agent tasks ---------------------------------------------------------
 
-  createTask({ sessionId = null, goal = '', resumedFrom = null, id = null } = {}) {
+  createTask({ sessionId = null, goal = '', resumedFrom = null, id = null, lastProgressAt = null } = {}) {
     this._ensureOpen();
     const taskId = typeof id === 'string' && id.trim() ? id.trim().slice(0, 120) : randomUUID();
     const sid = sessionId && this.getSession(sessionId) ? sessionId : null;
     const ts = nowIso();
     const text = typeof goal === 'string' ? goal.trim().slice(0, 4000) : '';
+    const progressAt = lastProgressAt === undefined || lastProgressAt === null
+      ? null
+      : (typeof lastProgressAt === 'string' ? lastProgressAt : new Date(lastProgressAt).toISOString());
     this.db.prepare(`INSERT INTO agent_tasks
-      (id, sessionId, goal, status, steps, lastVerifiedStep, evidence, reflections, answer, error, resumedFrom, createdAt, updatedAt, finishedAt)
-      VALUES (?, ?, ?, 'running', 0, 0, '[]', '[]', NULL, NULL, ?, ?, ?, NULL)`)
-      .run(taskId, sid, text, resumedFrom ?? null, ts, ts);
+      (id, sessionId, goal, status, steps, lastVerifiedStep, evidence, reflections, answer, error, resumedFrom, lastProgressAt, createdAt, updatedAt, finishedAt)
+      VALUES (?, ?, ?, 'running', 0, 0, '[]', '[]', NULL, NULL, ?, ?, ?, ?, NULL)`)
+      .run(taskId, sid, text, resumedFrom ?? null, progressAt, ts, ts);
     return this.getTask(taskId);
   }
 
@@ -1235,12 +1487,18 @@ export class MemoryStore {
     const answer = patch.answer === undefined ? current.answer : patch.answer;
     const error = patch.error === undefined ? current.error : patch.error;
     const resumedFrom = patch.resumedFrom === undefined ? current.resumedFrom : patch.resumedFrom;
+    let lastProgressAt = current.lastProgressAt;
+    if (patch.lastProgressAt !== undefined) {
+      if (patch.lastProgressAt === null) lastProgressAt = null;
+      else if (typeof patch.lastProgressAt === 'string' && patch.lastProgressAt.trim()) lastProgressAt = patch.lastProgressAt.trim();
+      else if (Number.isFinite(Number(patch.lastProgressAt))) lastProgressAt = new Date(Number(patch.lastProgressAt)).toISOString();
+    }
     const finishedAt = patch.finishedAt === undefined ? current.finishedAt : patch.finishedAt;
     const ts = nowIso();
     this.db.prepare(`UPDATE agent_tasks SET status = ?, steps = ?, lastVerifiedStep = ?, evidence = ?, reflections = ?,
-      answer = ?, error = ?, resumedFrom = ?, updatedAt = ?, finishedAt = ? WHERE id = ?`)
+      answer = ?, error = ?, resumedFrom = ?, lastProgressAt = ?, updatedAt = ?, finishedAt = ? WHERE id = ?`)
       .run(status, steps, lastVerifiedStep, safeJson(evidence), safeJson(reflections), answer ?? null, error ?? null,
-        resumedFrom ?? null, ts, finishedAt ?? null, id);
+        resumedFrom ?? null, lastProgressAt ?? null, ts, finishedAt ?? null, id);
     return this.getTask(id);
   }
 
@@ -1263,17 +1521,73 @@ export class MemoryStore {
     return { sessionId, type, data: parseJson(data, null), createdAt };
   }
 
-  listAudit({ limit = 100, sessionId = null } = {}) {
+  _auditWhere({ sessionId = null, type = null, since = null } = {}) {
+    const clauses = [];
+    const params = [];
+    if (sessionId !== null && sessionId !== undefined) {
+      clauses.push('sessionId = ?');
+      params.push(sessionId);
+    }
+    if (type !== null && type !== undefined) {
+      const list = (Array.isArray(type) ? type : [type]).filter((t) => typeof t === 'string' && t);
+      if (list.length) {
+        clauses.push(`type IN (${list.map(() => '?').join(', ')})`);
+        params.push(...list);
+      }
+    }
+    if (since !== null && since !== undefined && since !== '') {
+      let sinceIso = null;
+      if (typeof since === 'string') sinceIso = since;
+      else {
+        const d = new Date(since);
+        if (!Number.isNaN(d.getTime())) sinceIso = d.toISOString();
+      }
+      if (sinceIso) {
+        clauses.push('createdAt >= ?');
+        params.push(sinceIso);
+      }
+    }
+    return { where: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', params };
+  }
+
+  listAudit({ limit = 100, sessionId = null, type = null, since = null, offset = 0 } = {}) {
     this._ensureOpen();
     const max = Math.max(0, toInt(limit, 100));
     if (!max) return [];
-    let rows;
-    if (sessionId !== null && sessionId !== undefined) {
-      rows = this.db.prepare('SELECT * FROM audit WHERE sessionId = ? ORDER BY id DESC LIMIT ?').all(sessionId, max);
-    } else {
-      rows = this.db.prepare('SELECT * FROM audit ORDER BY id DESC LIMIT ?').all(max);
-    }
+    const skip = Math.max(0, toInt(offset, 0));
+    const { where, params } = this._auditWhere({ sessionId, type, since });
+    const rows = this.db.prepare(`SELECT * FROM audit ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...params, max, skip);
     return rows.map((row) => this._mapAudit(row));
+  }
+
+  getAuditCount({ sessionId = null, type = null, since = null } = {}) {
+    this._ensureOpen();
+    const { where, params } = this._auditWhere({ sessionId, type, since });
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM audit ${where}`).get(...params);
+    return Number(row?.n) || 0;
+  }
+
+  pruneAudit({ maxEntries = 5000, retentionDays = 30 } = {}) {
+    this._ensureOpen();
+    const max = Math.max(0, toInt(maxEntries, 5000));
+    const days = Math.max(0, toInt(retentionDays, 30));
+    const cutoff = new Date(Date.now() - days * 86400000).toISOString();
+    let deleted = 0;
+    this._tx(() => {
+      const old = this.db.prepare('DELETE FROM audit WHERE createdAt < ?').run(cutoff);
+      deleted += Number(old.changes) || 0;
+      if (max === 0) {
+        const all = this.db.prepare('DELETE FROM audit').run();
+        deleted += Number(all.changes) || 0;
+      } else {
+        const extra = this.db.prepare(`DELETE FROM audit WHERE id NOT IN (
+          SELECT id FROM audit ORDER BY id DESC LIMIT ?
+        )`).run(max);
+        deleted += Number(extra.changes) || 0;
+      }
+    });
+    return { deleted };
   }
 
   exportData() {

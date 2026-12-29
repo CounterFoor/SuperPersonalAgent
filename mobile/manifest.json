@@ -1,0 +1,75 @@
+{
+  "name": "SPA",
+  "appid": "__UNI__SPA0001",
+  "description": "SPA 个人智能体跨端移动 App：端到端加密远程访问主机",
+  "versionName": "0.1.0",
+  "versionCode": "100",
+  "transformPx": false,
+  "vueVersion": "3",
+  "uniStatistics": {
+    "enable": false
+  },
+  "app-plus": {
+    "usingComponents": true,
+    "nvueStyleCompiler": "uni-app",
+    "compilerVersion": 3,
+    "schemes": "spa",
+    "splashscreen": {
+      "alwaysShowBeforeRender": true,
+      "waiting": true,
+      "autoclose": true,
+      "delay": 0
+    },
+    "modules": {},
+    "distribute": {
+      "android": {
+        "permissions": [
+          "<uses-permission android:name=\"android.permission.INTERNET\"/>",
+          "<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>",
+          "<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>"
+        ],
+        "abiFilters": ["arm64-v8a", "armeabi-v7a"],
+        "minSdkVersion": 24,
+        "targetSdkVersion": 34,
+        "schemes": "spa"
+      },
+      "ios": {
+        "dSYMs": false,
+        "idfa": false,
+        "urltypes": "spa",
+        "privacyDescription": {
+          "NSLocalNetworkUsageDescription": "SPA 需要在局域网内直连你的个人主机以建立端到端加密的远程会话。"
+        }
+      },
+      "sdkConfigs": {}
+    }
+  },
+  "app-harmony": {
+    "distribute": {
+      "bundleName": "com.spa.mobile",
+      "permissions": [
+        { "name": "ohos.permission.INTERNET" },
+        { "name": "ohos.permission.GET_NETWORK_INFO" }
+      ]
+    }
+  },
+  "h5": {
+    "title": "SPA",
+    "router": {
+      "mode": "hash",
+      "base": "./"
+    },
+    "devServer": {
+      "https": false
+    },
+    "template": "index.html"
+  },
+  "quickapp": {},
+  "mp-weixin": {
+    "appid": "",
+    "setting": {
+      "urlCheck": false
+    },
+    "usingComponents": true
+  }
+}

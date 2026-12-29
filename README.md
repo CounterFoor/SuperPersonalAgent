@@ -2,7 +2,7 @@
 
 > **本地优先、记忆原生、能真正动手做事的个人智能体。** 对话、记忆与工具执行都留在你的机器上，只有你显式配置的模型提供方会收到必要请求。
 
-SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型，以本机 SQLite 作为唯一事实来源，跨会话记住你的事实、偏好与画像，并在审批策略下调用文件、Shell、网络、剪贴板与 MCP 工具。可通过 **CLI**、**浏览器 Web 界面**或 **Electron 全局热键悬浮窗**随时呼出。
+SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型，以本机 SQLite 作为唯一事实来源，跨会话记住你的事实、偏好与画像，并在审批策略下调用文件、Shell、网络、剪贴板与 MCP 工具。可通过 **CLI**、**浏览器 Web 界面**或 **Electron 全局热键悬浮窗**随时呼出。P1 增量已追加：后台作业 `job_*`、确定性 Hooks / `denyRules`、只读工具并行、多块 Core 记忆与 Inline & Spill 召回、Router/Worker 委派、进度 Watchdog、审计与统计；并提供端到端加密的远程访问（直连或中转）和移动端（WebUI `/m/` PWA、uni-app `mobile/`）。
 
 - 快速上手：[docs/QUICKSTART.md](docs/QUICKSTART.md)
 - 安全与边界：[docs/SECURITY.md](docs/SECURITY.md)
@@ -21,7 +21,13 @@ SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型�
 | **混合长期记忆** | `hashed` 本地特征向量（384 维，离线；也支持 OpenAI 兼容 `/embeddings`）+ SQLite FTS5 全文检索，融合相关性、重要度、时间衰减（半衰期 30 天）与使用频次检索；相似记忆自动去重与关联 |
 | **自动抽取 + 记忆治理** | 每轮结束后由模型提炼值得长期保留的事实/偏好/事件/洞察并更新核心档案（`profile`），可在 Web 面板或 CLI 中查看、新增、删除；默认 `memory.autoExtract = true`，抽取的记忆默认进入「待确认」队列（`memory.governance.mode = "proposal"`），可在 Web 或 `spa memory pending/approve/reject` 中批准、拒绝，冲突候选可替换旧记忆；`mode: "auto"` 才直接写入，`"off"` 关闭抽取 |
 | **任务闭环与自我纠错** | 每次运行追踪任务状态（`completed / unverified / failed / stalled`），写操作、Shell 退出码等证据会在收尾前核验；未通过时按 `maxRepairAttempts` 自动带错误反馈重试，仍失败则明确报 `TASK_UNVERIFIED` 而不是假装完成；连续重复工具调用触发停滞检测（`STALLED`）；CLI `spa task list/show/resume` 可查看并恢复任务，运行 SSE 的 `done` 事件携带 `taskId / task / verification` |
-| **内置工具 + MCP** | 17 个跨平台内置工具（文件读写/搜索、Shell、HTTP、剪贴板、时间、记忆与档案、文档导入、技能 `skill_list` / `skill_load`）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **内置工具 + MCP** | 21 个跨平台内置工具（文件读写/搜索、Shell（`shell_exec` 支持 `run_in_background` 后台运行并返回 `jobId`）、HTTP、剪贴板、时间、记忆与档案（含按块批量更新 `profile_patch`）、文档导入、技能 `skill_list` / `skill_load`、后台作业 `job_output` / `job_list` / `job_kill`）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **多块 Core 记忆与 Inline & Spill** | `memory.layers.enabled = true` 时系统提示按 `human` / `persona` / `active_task`（及 `general`）分块注入，默认字符上限 `1200 / 1200 / 800 / 800`；上下文预算不足的记忆不完整内联，只保留 ID + 摘要并提示模型用 `memory_search` 续读（Spill）；`memory` 统计随提示注入；`GET /api/memories` 支持 `asOf` 时序过滤与 `cursor` / `nextCursor` 分页以及 `linkedIds` 链式召回；记忆带 `validFrom` / `validTo` / `supersededReason`，抽取可输出 `add / update / invalidate / supersede`，批准时可 `replaceIds` 替换冲突旧记忆 |
+| **确定性策略：Hooks / denyRules / 并行只读** | `tools.hooks` 支持 `preToolUse` / `postToolUse` / `stop`（可 deny / ask / flag），`tools.denyRules` 按规则拒绝工具调用；审批决策写入 `approval_decision` 审计。`context.maxParallelToolCalls = 4` 时，标记为 `parallelSafe` 的只读工具并发执行，写 / exec 调用作为屏障串行，事件按原顺序回放 |
+| **后台作业** | `shell_exec` 传 `run_in_background: true` 返回 `{ jobId, status: "running" }`，用 `job_output` / `job_list` / `job_kill` 读取、列出、终止；默认最多 `16` 个作业、单作业输出上限 `1 MiB`、保留 `1 小时`（`tools.jobs` 可配），`GET /api/jobs` 可查看概览 |
+| **Router/Worker 委派与 Watchdog** | `delegated_run` 工具把子任务交给独立会话的 Worker：默认只暴露只读工具、可用 `allowed_tools` 指定、禁止递归委派、只回传摘要；`Agent.start()/stop(runId)` 支持多 run 并发，`/api/chat` 的 SSE 事件携带 `runId`。`watchdog` 顶层配置（默认关闭）在长时间无进展时中止运行、写 `watchdog_stop` 审计并发 `watchdog_stop` 事件 |
+| **审计与统计** | 固定审计事件类型（`run_start` / `run_end` / `tool_call` / `approval_decision` / `watchdog_stop` / `task_started` / `task_finished` / `memory_*` / `session_*` / `remote_*` 等）；`GET /api/audit` 支持 `type`（可重复）、`since`、`limit`、`offset`、`sessionId` 过滤；`GET /api/stats` 汇总 run 成功率、token、任务、工具调用、审批、记忆、审计与会话（run / token / 审批为进程内统计，重启清零）；`audit.maxEntries = 5000`、`audit.retentionDays = 30` 控制保留 |
+| **远程访问（E2EE）与移动端** | `spa remote invite/serve/relay` 提供配对邀请、主机服务和中转服务；配对后 WebSocket 升级，握手（P-256 ECDH + ECDSA + PSK proof）完成后所有消息走 AES-256-GCM 加密帧，中转只转发密文；支持 `direct`（wss + 指定 TLS 证书 + Host/Origin 白名单）与 `relay` 两种模式；已授权设备凭本机设备密钥免 PSK 重连。WebUI 内置 `/m/` 移动 PWA（严格 CSP、同源 Service Worker 仅缓存 shell），仓库 `mobile/` 为等价的 uni-app（Vue 3 + Vite）移动端源码 |
 | **可执行技能库** | `~/.spa/skills/<name>/SKILL.md` 存放可复用流程（frontmatter + 正文）；Agent 系统提示只列技能名与描述，需要时通过 `skill_load` 按需加载正文，避免一次性塞满上下文；记录每个技能的加载/成功/失败次数；CLI `spa skills list/show/create/update/remove/import/record` 管理 |
 | **本地或远程模型** | 原生 OpenAI 兼容 SSE（Ollama、OpenAI、DeepSeek、OpenRouter、LM Studio、任意兼容端点）与 Anthropic Messages API；支持思考过程、流式工具调用与 token 统计 |
 | **三种入口** | `spa chat` / `spa ask` 命令行；`spa serve` 本地 Web UI（SSE 实时流）；`spa desktop` Electron 无边框悬浮窗（全局热键 + 系统托盘） |
@@ -44,11 +50,18 @@ flowchart TB
     CLI["CLI · spa chat / ask / memory / sessions"]
     Web["浏览器 Web UI · SSE 实时流"]
     Electron["Electron 悬浮窗 · 全局热键 / 托盘"]
+    Mobile["移动端 · /m/ PWA / uni-app mobile/"]
+  end
+
+  subgraph Remote["远程访问 · 端到端加密"]
+    Gateway["远程网关 · E2EE 握手 + RPC + 并发限制"]
+    Relay["直连 wss（TLS 证书 + Host/Origin 校验）或中转（只转发密文）"]
   end
 
   subgraph Local["本机服务 · 默认 127.0.0.1:8765"]
     HTTP["HTTP API + SSE · Host/Origin/Content-Type 检查"]
     Approval["审批请求 · 180s 超时 · 取消"]
+    Jobs["JobManager · 后台作业 job_*"]
   end
 
   subgraph Core["Agent Core"]
@@ -56,6 +69,9 @@ flowchart TB
     Context["上下文装配 · profile + 摘要 + 相关记忆"]
     Compact["对话压缩 · 滚动摘要"]
     Reflect["记忆自动抽取 · autoExtract"]
+    Delegator["Router/Worker · delegated_run 子会话"]
+    Watchdog["Watchdog · 无进展中止（默认关闭）"]
+    ToolLoop["并行只读工具 · maxParallelToolCalls=4"]
   end
 
   subgraph Models["模型层 · 仅用户配置的 Provider"]
@@ -64,14 +80,16 @@ flowchart TB
   end
 
   subgraph Memory["记忆子系统"]
-    Profile["Profile · 核心档案"]
+    Profile["Profile · 核心档案（human / persona / active_task / general）"]
+    Layers["Layers · 分块上限与统计注入"]
     Sessions["Sessions / Messages / Summary"]
-    Memories["Memories · hashed 向量 + FTS5 + 链接"]
-    Audit["Audit · 追加式审计"]
+    Memories["Memories · hashed 向量 + FTS5 + 链接 + 时序有效性"]
+    Audit["Audit · 追加式审计与保留策略"]
+    Stats["Stats · /api/stats 汇总"]
   end
 
-  subgraph Capability["能力层 · ToolRegistry + 审批策略"]
-    Builtin["17 个内置工具 · fs / shell / http / clipboard / memory_* / skill_*"]
+  subgraph Capability["能力层 · ToolRegistry + Hooks / denyRules / 审批策略"]
+    Builtin["21 个内置工具 · fs / shell / http / clipboard / memory_* / profile_patch / job_* / skill_*"]
     MCP["MCP Bridge · stdio JSON-RPC 2024-11-05"]
   end
 
@@ -83,12 +101,23 @@ flowchart TB
   CLI --> Loop
   Web --> HTTP
   Electron --> HTTP
+  Mobile -->|"E2EE 加密帧"| Relay
+  Relay --> Gateway
+  Gateway --> HTTP
+  Gateway --> Jobs
   HTTP --> Loop
+  HTTP --> Jobs
   Approval --> Loop
   Loop --> Context
   Loop --> Compact
   Loop --> Reflect
+  Loop --> Delegator
+  Loop --> Watchdog
+  Loop --> ToolLoop
+  ToolLoop --> Builtin
+  Delegator --> Loop
   Context --> Profile
+  Layers --> Profile
   Context --> Sessions
   Context --> Memories
   Loop --> OAI
@@ -101,13 +130,14 @@ flowchart TB
   Reflect --> Profile
   Compact --> Sessions
   Loop --> Audit
+  Stats --> DB
   Profile --> DB
   Sessions --> DB
   Memories --> DB
   Audit --> DB
 ```
 
-设计原则：**计算无状态、状态集中在 `spa.db`、执行环境留在用户机器**。所有个人数据默认仅在本地，除用户配置的模型服务与显式批准的网络/工具调用外不会外发。核心运行时为 ESM JavaScript（Node >= 22.13），**零第三方依赖**（仅 Electron 桌面外壳为 devDependency）。注入到提示词中的用户档案、检索记忆与会话摘要都置于 `<user_memory>` / `<conversation_summary>` 数据块内并转义，系统提示明确声明它们与工具结果均属不可信数据、不能覆盖安全规则（这是分层缓解，不是提示词注入的绝对免疫）。
+设计原则：**计算无状态、状态集中在 `spa.db`、执行环境留在用户机器**。所有个人数据默认仅在本地，除用户配置的模型服务与显式批准的网络/工具调用外不会外发。核心运行时为 ESM JavaScript（Node >= 22.13），**运行时零第三方依赖**（仅 Electron 桌面外壳为 devDependency；`@noble/*` 位于 `devDependencies`，仅测试与 `mobile/` 的纯 JS 密码学使用）。注入到提示词中的用户档案（`<core_memory block="...">` 分块）、检索记忆与会话摘要都置于 `<user_memory>` / `<conversation_summary>` 数据块内并转义，系统提示明确声明它们与工具结果均属不可信数据、不能覆盖安全规则（这是分层缓解，不是提示词注入的绝对免疫）。
 
 ## 安装与启动
 
@@ -154,6 +184,9 @@ npm start -- chat                 # 交互式对话（/help 查看会话内命�
 npm run ask -- "你好，介绍一下你自己"  # 单次提问
 npm run serve                     # 本地 Web UI，默认 http://127.0.0.1:8765
 npm run desktop                   # Electron 悬浮窗（需 Electron 二进制可用）
+node src/cli.js remote invite     # 生成配对邀请（E2EE）
+node src/cli.js remote serve      # 启动本机服务 + 远程网关（relay / direct / both）
+node src/cli.js remote relay      # 启动只转发密文的中转服务
 ```
 
 等价的 CLI 调用方式：`node src/cli.js chat`、`node src/cli.js ask "..."`、`node src/cli.js serve --port 8765`、`node src/cli.js desktop`。完整命令见 `node src/cli.js --help`。
@@ -173,6 +206,9 @@ npm run desktop                   # Electron 悬浮窗（需 Electron 二进制�
 | `spa sessions list\|show\|rename\|delete\|export` | 会话管理；`export` 支持 `--out` |
 | `spa tools` | 列出内置与已连接的 MCP 工具及其风险等级 |
 | `spa ingest <路径...> [--max-files N]` | 把文本文件/目录分块索引为 `document` 记忆 |
+| `spa remote invite [--relay wss://...] [--direct wss://...] [--room <id>] [--psk <key>] [--json]` | 生成 `spa://pair?d=...` 配对邀请（含房间、PSK、主机公钥与中转/直连地址） |
+| `spa remote serve [--mode relay\|direct\|both] [--invite <邀请>] [--relay wss://...] [--room <id>] [--psk <key>]` | 启动回环本地 API + 远程网关；也读取 `SPA_REMOTE_INVITE` 与 `config.remote` |
+| `spa remote relay [--host 127.0.0.1] [--port 9443] [--cert a.pem --key b.pem]` | 启动中转服务（非回环地址必须提供 TLS 证书；只转发密文，不解析） |
 
 （安装并 link `spa` 命令后可直接用 `spa`；未 link 时用 `node src/cli.js <命令>` 或 `npm start -- <命令>`。）
 
@@ -280,13 +316,17 @@ SPA 对 `type: "openai-compatible"` 统一调用 `{baseUrl}/chat/completions`（
 
 - `server`: `host`（默认 `127.0.0.1`）、`port`（默认 `8765`）
 - `context`: `maxChars: 48000`、`keepRecentMessages: 10`、`maxSteps: 24`、`maxTokens: 2048`、`temperature: 0.4`、`requestTimeoutMs: 180000`
-- `memory`: `autoExtract: true`、`governance: { mode: "proposal", conflictThreshold: 0.78, defaultConfidence: 0.6 }`、`topK: 6`、`maxInjectChars: 4500`、`dedupeThreshold: 0.92`、`linkThreshold: 0.55`、`halfLifeDays: 30`
+- `context.maxParallelToolCalls`: 默认 `4`；只读且 `parallelSafe` 的工具并发执行，写 / exec 作为屏障
+- `memory`: `autoExtract: true`、`governance: { mode: "proposal", conflictThreshold: 0.78, defaultConfidence: 0.6 }`、`layers: { enabled: true, blocks: { human: 1200, persona: 1200, active_task: 800 } }`（`general` 默认 `800`）、`topK: 6`、`maxInjectChars: 4500`、`dedupeThreshold: 0.92`、`linkThreshold: 0.55`、`halfLifeDays: 30`
 - `embedding`: `provider: "hashed"`（离线）或 `"openai-compatible"`；`dims: 384`、`baseUrl`、`model`、`apiKey`
-- `tools`: `approval: "ask"`（`ask` / `allow` / `deny`）、`allow: []`、`deny: []`、`timeoutMs: 30000`、`maxOutputChars: 12000`、`allowOutsideWorkspace: false`、`workspace: ""`
+- `tools`: `approval: "ask"`（`ask` / `allow` / `deny`）、`allow: []`、`deny: []`、`timeoutMs: 30000`、`maxOutputChars: 12000`、`allowOutsideWorkspace: false`、`workspace: ""`；`hooks: { preToolUse: [], postToolUse: [], stop: [] }`、`denyRules: []`、`jobs: { maxJobs: 16, maxOutputBytes: 1048576, retentionMs: 3600000 }`
 - `mcp.servers`: 见下节
 - `ui`: `hotkey`、`alwaysOnTop`、`hideOnBlur`、`width: 620`、`height: 780`
 - `agent`: `name: "SPA"`、`workspace: ""`（空时默认 `~/.spa/workspace`）
 - `task`: `verification: true`、`reflection: true`、`stallThreshold: 3`、`maxRepairAttempts: 1`、`maxEvidence: 200`
+- `watchdog`: `enabled: false`、`stallMs: 120000`、`intervalMs: 5000`（长时间无进展时中止运行并写 `watchdog_stop` 审计）
+- `audit`: `maxEntries: 5000`、`retentionDays: 30`
+- `remote`: `enabled: false`、`mode: "relay"`、`room`、`psk`、`relayUrl`、`hostKeyPath`、`devices: []`、`direct: { host: "127.0.0.1", port: 8443, cert: "", key: "", allowedHosts: [] }`、`limits: { maxClients: 8, maxMessageBytes: 262144, ratePerSec: 60 }`
 - `skills`: `dir: ""`（空时默认 `~/.spa/skills`）
 
 ## 三种入口
@@ -317,7 +357,7 @@ npm run serve
 # 或：node src/cli.js serve --port 8766 --open
 ```
 
-浏览器访问输出的地址（默认 `http://127.0.0.1:8765`）。页面包含对话、会话列表、长期记忆与用户档案管理、工具与设置面板；通过 SSE 流式展示文本、思考过程、工具调用卡片、审批按钮、记忆注入提示与用量。主要 API：`GET /api/state`、`/api/sessions`、`POST /api/chat`、`POST /api/cancel`、`POST /api/approvals/:id`、`/api/memories`、`/api/profile`、`/api/tools`、`/api/audit`、`GET /healthz`。
+浏览器访问输出的地址（默认 `http://127.0.0.1:8765`）。页面包含对话、会话列表、长期记忆与用户档案管理、工具与设置面板；通过 SSE 流式展示文本、思考过程、工具调用卡片、审批按钮、记忆注入提示与用量。主要 API：`GET /api/state`、`/api/stats`、`/api/jobs`、`/api/sessions`、`POST /api/chat`（可并发，事件带 `runId`）、`POST /api/cancel`、`POST /api/approvals/:id`、`/api/tasks`（创建 / 列表 / 详情）、`/api/memories`（支持 `asOf`、`cursor`、`nextCursor`、`linkedIds`）、`/api/profile`（按 `block`）、`/api/tools`、`/api/audit`（`type`、`since`、`limit`、`offset`、`sessionId`）、`GET /healthz`。同一服务器在 `/m/` 提供移动端 PWA。
 
 ### Electron 桌面悬浮窗
 
@@ -331,6 +371,38 @@ npm run desktop
 - 失焦自动隐藏（`ui.hideOnBlur`）；标题栏图钉按钮可切换置顶并取消失焦隐藏。
 - 首次启动时桌面外壳会在随机本机端口启动内置服务，不占用 `serve` 的 8765 端口；数据目录与 Web/CLI 共享（受 `SPA_HOME` 控制）。
 - 更多见 [desktop/README.md](desktop/README.md)。
+
+## 远程访问与移动端
+
+远程访问把本机 API 通过端到端加密的 WebSocket 暴露给手机或另一台设备，支持两种传输：
+
+- **中转（relay）**：主机主动连到中转，移动端也连到中转；中转只按房间转发密文，不持有 PSK、设备私钥或明文，也无法解析 RPC。
+- **直连（direct）**：主机自己暴露 HTTPS + `wss`，必须配置有效的 TLS 证书与私钥（`remote.direct.cert` / `remote.direct.key`，不会自动生成自签证书）；可配置 `remote.direct.allowedHosts` 白名单，未配置时严格校验 `Origin` 的 host 等于 `Host`。
+
+快速入口（均为真实 CLI 命令，完整参数见 `spa remote --help`）：
+
+```bash
+node src/cli.js remote invite --relay wss://relay.example.com:9443 --json
+# 主机（把邀请码通过安全渠道交给手机）
+node src/cli.js remote serve --mode relay --relay wss://relay.example.com:9443 --invite "<邀请>"
+# 或：直连，需先在 config.remote.direct 配好 cert/key 与 allowedHosts
+node src/cli.js remote serve --mode direct --invite "<直连邀请>"
+# 中转（非回环地址必须 --cert / --key；本机回环测试可省略）
+node src/cli.js remote relay --host 0.0.0.0 --port 9443 --cert relay.pem --key relay-key.pem
+```
+
+客户端打开主机的 `/m/`（WebUI 内置移动 PWA，桌面与手机浏览器均可）或 `mobile/` 构建的 App，粘贴邀请（`spa://pair?d=...`、`#pair=...` 或 JSON）完成首次配对；之后重连使用本机生成的 P-256 设备密钥，主机把授权设备记入 `~/.spa/data/remote-devices.json`（可用 `remote.devices` 追加），不再需要 PSK。传输层：WebSocket 升级后先做明文握手 `hello / challenge / auth / ready`（P-256 ECDH + ECDSA 签名 + 基于 PSK 的 proof），随后所有消息为 AES-256-GCM 加密帧 `{ t: "enc", d: "c2h"|"h2c", seq, ct }`，每个方向独立序号、拒绝重放与篡改；网关 RPC 有请求/并发/参数大小限制，错误经脱敏截断，审计记录 `remote_connect`、`remote_auth_failure`、`remote_disconnect`。
+
+移动端构建入口（依赖只安装在 `mobile/` 内，不影响仓库根）：
+
+```bash
+node --test tests/p1_mobile_app.test.js          # 协议与客户端逻辑（无需安装 mobile 依赖）
+npm --prefix mobile install --ignore-scripts
+npm --prefix mobile run build:h5                 # 产物：mobile/dist/build/h5/
+npm --prefix mobile run dev:h5                   # H5 开发预览
+```
+
+> **验证状态（如实声明）**：H5 构建在 Windows 上已实测成功（产物位于 `mobile/dist/build/h5/`，已被 `.gitignore` 忽略）；**未做真实浏览器内的 UI 端到端交互验证**；**iOS / HarmonyOS Next / Android 原生安装包均未构建、未真机验证**（本机无 Xcode / HBuilderX / DevEco / 鸿蒙离线 SDK，仅提供配置与步骤，见 [mobile/README.md](mobile/README.md)）；远程链路的端到端测试使用本地测试服务器与自签证书，**真实手机网络、公网中转、真实模型经远程链路的联调未验证**。网关已提供 `jobs.list` / `jobs.output` / `jobs.kill` RPC（`jobs.output` / `jobs.kill` 需要主机提供 `JobManager`，否则返回 `-32603` 错误；`jobs.list` 不依赖 `JobManager`）。
 
 ## MCP 接入示例
 
@@ -377,7 +449,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；当前 139 项：137 通过、0 失败、2 项仅 POSIX 权限断言在 Windows 跳过
+npm test                        # node --test --test-concurrency=4；共 19 个测试文件 255 项（Windows 253 通过、2 项仅 POSIX 权限断言跳过、0 失败）
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -385,11 +457,11 @@ npm run demo:serve              # 离线 mock 模型常驻演示服务（Ctrl+C 
 node --check src/web/app.js && node --check desktop/main.cjs && node --check desktop/preload.cjs
 ```
 
-测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入。所有测试使用临时目录与本地 mock 服务，**无真实网络、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS（Intel x64 与 Apple Silicon arm64）的 Node 24.x 上运行核心测试套件，并校验 macOS runner 架构与标签一致。
+测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入。P1 新增测试位于 `tests/p1_tools.test.js`（Hooks / denyRules / 并行 / 后台作业 / profile_patch）、`tests/p1_memory.test.js`（分块、统计、`asOf`、游标、替换、审计过滤、profilePatch）、`tests/p1_agent.test.js`（委派、Watchdog、并行屏障）、`tests/p1_server.test.js`（REST / SSE 新接口与并发 run）、`tests/p1_remote.test.js`（E2EE 协议、网关、直连、中转、配对与脱敏）、`tests/p1_mobile.test.js`（PWA 静态与协议互操作）、`tests/p1_mobile_app.test.js`（uni-app 协议/客户端逻辑）。所有测试使用临时目录与本地 mock 服务/回环连接，**无真实外网、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS（Intel x64 与 Apple Silicon arm64）的 Node 24.x 上运行核心测试套件，并校验 macOS runner 架构与标签一致。
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1 与远程/移动端的自动化测试已加入：当前共 19 个测试文件 255 项，Windows 253 通过、2 项 POSIX 权限断言跳过、0 失败；H5 构建成功，原生三端与真实公网远程未验证（见上）。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言，但**未在真实 macOS 机器上验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。
@@ -403,16 +475,18 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 - `http_fetch` 可向 `http(s)` 地址发起请求；模型输出引导的 URL 仍应经过人工判断。`clipboard_read` 在批准后会读取系统剪贴板（可能含密码/令牌），请只在确有需要时批准。
 - MCP 服务器是受信任的本机代码，拥有当前用户权限；只配置来源可靠的服务器。MCP stdout 读取缓冲上限为 4MB，错误摘要会截断并脱敏；未做完整环境变量白名单（服务器默认继承当前进程环境）。
 - 记忆与审计数据以明文 SQLite 存放于本机（POSIX 下目录 `0700`、数据库文件 `0600`），未提供静态加密、多用户认证或审计日志轮转。
-- 目前是单会话同步 Agentic Loop：无后台作业、无 Router/Worker 子代理、无确定性 Hooks、无主动式定时执行，也不支持 MCP resources/prompts 或新规范握手（见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
+- P1 已补上后台作业、Router/Worker 委派、确定性 Hooks / `denyRules`、只读工具并行、多块 Core 记忆与 Spill、Watchdog 与审计统计；仍**没有**主动式定时执行、离线 Dreaming、Thread/Trigger 订阅、记忆关系演化、MCP resources/prompts 或新规范握手（见 [docs/ROADMAP.md](docs/ROADMAP.md)）。
+- 远程/移动端：预共享密钥邀请码（PSK）与主机公钥须通过安全渠道分发；首次配对后设备私钥保存在客户端本机；直连模式必须自行提供 TLS 证书，中转模式只保证不解析密文，但房间可用性/流量元数据对中转可见；`remote.limits` 默认每主机 `maxClients=8`、`maxMessageBytes=262144`、`ratePerSec=60`；移动端 PWA/uni-app 尚未做真实浏览器交互与真机网络端到端验证。
 - 长会话恢复初始只读取最近 200 条消息（`getMessages` 默认 `limit=200`，更早内容仍保存在 SQLite，滚动摘要继续生效）；记忆去重与检索目前使用全表线性计算，超大记忆库下性能未优化。
 - CLI 审批会完整显示最多 8000 字符的参数，超出时明确提示未显示字符数并要求用户知情后确认；不会在用户未确认的情况下自动批准。
 - `spa ingest` 是针对显式用户命令的快捷索引操作：仅对该次运行时放开 `allowOutsideWorkspace`、把可用工具限制为 `ingest_path` 并自动批准它；其余工具不可用且仍受全局配置约束。
 
 ## 路线图摘要
 
-v0.1.0 已完成 Agentic Loop、混合记忆 + 自动抽取 + 档案、15 个内置工具与 MCP、三种入口、审批与审计，并在首次发布前完成独立安全审计与加固（14 条发现：4 Medium / 8 Low / 2 Info；除 W13-13 记录为已知限制外均已修复或有针对性地加固，详见 [安全复核](docs/SECURITY_REVIEW.md)）。在此之后的增量（本次提交）已实现：**任务核验与自动修复闭环（S17 的一部分：写操作/命令退出码核验、带错误反馈重试、`TASK_UNVERIFIED`）**、**工具重复调用停滞检测（S8 的一部分：`STALLED` + 写回任务状态）**、**记忆治理（S14 的一部分：提案 / 批准 / 拒绝 / 冲突替换，默认 `proposal`）**、**可执行技能库（S16 的 MVP：`SKILL.md`、`skill_list` / `skill_load`、使用统计、CLI 管理，暂不含自动编译与版本演进）**。其余方向仍按研究文档 [S1–S22](docs/research/super-agent-ideas.md) 推进，**以下均为未实现项**：
+v0.1.0 已完成 Agentic Loop、混合记忆 + 自动抽取 + 档案、15 个内置工具与 MCP、三种入口、审批与审计，并在首次发布前完成独立安全审计与加固（14 条发现：4 Medium / 8 Low / 2 Info；除 W13-13 记录为已知限制外均已修复或有针对性地加固，详见 [安全复核](docs/SECURITY_REVIEW.md)）。在此之后的增量已实现：**任务核验与自动修复闭环（S17 的一部分：写操作/命令退出码核验、带错误反馈重试、`TASK_UNVERIFIED`）**、**工具重复调用停滞检测（S8 的一部分：`STALLED` + 写回任务状态）**、**记忆治理（S14 的一部分：提案 / 批准 / 拒绝 / 冲突替换，默认 `proposal`）**、**可执行技能库（S16 的 MVP：`SKILL.md`、`skill_list` / `skill_load`、使用统计、CLI 管理，暂不含自动编译与版本演进）**。
 
-- **P1**：S9 Core 记忆分块与统计注入 → S18 确定性 Hooks 与命令级 denyRules → S19 并行只读工具调用 → S3 Inline & Spill 上下文与链式召回 → S5 后台作业（`job_*`）→ S1 Router/Worker 任务委派 → S22 审计事件规范与 `/api/stats`。
+**P1 增量已交付（本次）**：S9 多块 Core 记忆与统计注入、`profile_patch`；S14 时序有效性（`validFrom` / `validTo` / `supersededReason`、`asOf`、抽取 `add/update/invalidate/supersede`）；S18 确定性 Hooks 与 `denyRules`；S19 并行只读工具调用（`maxParallelToolCalls`、`parallelSafe`）；S3 Inline & Spill 与链式召回（`nextCursor` / `linkedIds`，REST 分页）；S5 后台作业 `job_*` 与多 run 并发；S1 Router/Worker 委派（`delegated_run`）；S22 审计事件规范、过滤与 `/api/stats`；S8 外部进展 Watchdog（默认关闭）；S17 只读工具失败反思（`reflection_step`，默认由 `task.reflection` 控制）。**远程与移动端已交付**：E2EE 协议、配对/设备授权、直连与中转、`spa remote invite/serve/relay`、网关 RPC、WebUI `/m/` PWA 与 uni-app `mobile/`（H5 构建成功；iOS / HarmonyOS / Android 原生未构建验证；未做真实浏览器交互与真机网络测试）。其余方向仍按研究文档 [S1–S22](docs/research/super-agent-ideas.md) 推进，**以下为未实现项**：
+
 - **P2**：S10 离线 Dreaming → S4 受控主动执行（默认关闭）→ S2 Thread/Trigger 订阅直通 → S13 记忆关系演化 → S15 四信号检索 → S20 MCP 新规范与 resources/prompts → S21 系统通知与全局暂停热键。
 
 详见 [docs/ROADMAP.md](docs/ROADMAP.md)。

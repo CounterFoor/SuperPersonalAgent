@@ -32,7 +32,7 @@ npm run desktop       # 系统级悬浮窗（全局热键默认 Ctrl/Cmd+Shift+S
 
 ### 为什么 `npm install` 会下载 Electron？能跳过吗？
 
-Electron 是唯一的开发依赖，供 `npm run desktop` 和 `npm run test:ui` 使用。只使用 CLI/Web 时，其核心运行时**零第三方依赖**，可以跳过安装 Electron（例如 `npm install --omit=dev`，然后直接运行 `node src/cli.js ...`）。在中国网络下若 GitHub 下载缓慢，可先设置镜像：`$env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"` 再安装。
+开发依赖包括 Electron（供 `npm run desktop` 和 `npm run test:ui` 使用）以及远程 E2EE 使用的 `@noble/ciphers`、`@noble/curves`、`@noble/hashes`。本地核心运行时只使用 Node 内置模块；移动端目录 `mobile/` 另有自己的 uni-app + Vue 3 依赖树。典型安装使用 `npm ci --ignore-scripts` 或 `npm install`；在中国网络下若 GitHub 下载缓慢，可先设置 Electron 镜像：`$env:ELECTRON_MIRROR="https://npmmirror.com/mirrors/electron/"` 再安装。
 
 ## 模型与配置
 
@@ -123,6 +123,15 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 不会无限，但**当前不会自动归档**：相似条目（同 kind、cosine 达到阈值）会合并，也可以通过 `supersededBy` 被替代；旧的、低相关条目仍留在库里并参与全表向量扫描。大量导入（`ingest_path`）后检索会变慢，可在记忆面板删除不需要的文件记忆。自动归档与候选预筛在路线图 S7。
 
+## 远程访问与移动端（P1）
+
+### 如何在手机上访问 SPA？
+- 本地 PWA：`npm run serve` 后访问 `http://127.0.0.1:8765/m/`（与主 Web UI 同一服务）。
+- 远程（实验性，默认关闭）：用 `node src/cli.js remote invite` 生成配对邀请，`node src/cli.js remote serve --mode relay|direct|both --invite <邀请>` 启动加密网关；直连需要 `--cert/--key`，中转可用 `node src/cli.js remote relay`。跨端 App 源码在 `mobile/`（uni-app，支持 HarmonyOS Next / iOS / Android / H5），H5 构建命令 `npm --prefix mobile run build:h5`。详见 [QUICKSTART.md](QUICKSTART.md) 与 [SECURITY.md](SECURITY.md)。原生端与真实公网中转尚未在本机真机验证。
+
+### 为什么会话/工具支持多任务并发与后台作业？
+可在 `config.json` 设置 `context.maxParallelToolCalls`（只读且 `parallelSafe` 的工具并行）、`tools.jobs`（后台 Shell 作业上限/保留）、`tools.hooks` / `tools.denyRules`（确定性规则）、`watchdog`（停滞检测）与 `remote`（E2EE 网关）；默认仅启用安全的本地行为。
+
 ## 工具、审批与权限
 
 ### 为什么工具调用有时弹窗、有时直接执行？
@@ -139,7 +148,7 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 ### 内置有哪些工具？
 
-共 17 个：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`ingest_path`、`skill_list`、`skill_load`。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+共 21 个：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`（支持 `run_in_background`）、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`profile_patch`、`ingest_path`、`skill_list`、`skill_load`、`job_output`、`job_list`、`job_kill`。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
 
 ### 如何接入 MCP 工具？
 
@@ -202,7 +211,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 139 个测试（Windows 跳过 2 个 POSIX 权限用例）
+npm test              # 255 个测试（Windows 253 通过、2 个 POSIX 权限用例跳过）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

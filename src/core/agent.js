@@ -18,6 +18,7 @@ import { extractMemories, summarizeMessages } from '../memory/consolidation.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Watchdog } from './watchdog.js';
 
 const MUTATING_TOOLS = new Set([
   'fs_write', 'shell_exec', 'memory_remember', 'memory_forget', 'profile_set', 'clipboard_write', 'ingest_path',
@@ -162,6 +163,8 @@ export function buildSystemPrompt({
   profileText = '',
   summary = '',
   memories = [],
+  linkedMemories = [],
+  spilledCount = 0,
   hasTools = true,
   skills = [],
 }) {
@@ -213,8 +216,27 @@ export function buildSystemPrompt({
       const attrs = [
         `id="${escapePromptAttr(m.id)}"`,
         `kind="${escapePromptAttr(m.kind)}"`,
+        m.truncated === true ? 'truncated="true"' : null,
         typeof m.importance === 'number' ? `importance="${m.importance.toFixed(2)}"` : null,
         typeof m.score === 'number' ? `score="${m.score.toFixed(2)}"` : null,
+      ].filter(Boolean).join(' ');
+      lines.push(`<item ${attrs}>${escapePromptData(m.content)}</item>`);
+    }
+    lines.push('</user_memory>');
+  }
+  if (spilledCount > 0) {
+    lines.push('');
+    lines.push(`注意：有 ${spilledCount} 条相关记忆超出上下文预算，未完整内联。Some memories are stored but omitted; call memory_search with a more specific query to retrieve them.`);
+  }
+  if (Array.isArray(linkedMemories) && linkedMemories.length > 0) {
+    lines.push('');
+    lines.push('## 关联记忆（一跳链接，链式召回）');
+    lines.push('<user_memory kind="linked">');
+    for (const m of linkedMemories) {
+      const attrs = [
+        `id="${escapePromptAttr(m.id)}"`,
+        `kind="${escapePromptAttr(m.kind)}"`,
+        typeof m.importance === 'number' ? `importance="${m.importance.toFixed(2)}"` : null,
       ].filter(Boolean).join(' ');
       lines.push(`<item ${attrs}>${escapePromptData(m.content)}</item>`);
     }
@@ -246,6 +268,91 @@ export function makeCompleter(provider, { signal, maxTokens = 900, temperature =
     }
     return text;
   };
+}
+
+/**
+ * Group tool calls for execution: consecutive parallel-safe read-only calls are
+ * grouped into concurrent batches (bounded by maxParallel); anything else is a
+ * serial batch and acts as a barrier.
+ */
+export function planToolCallBatches(toolCalls, { registry = null, maxParallel = 4 } = {}) {
+  const limit = Math.max(1, Math.floor(Number(maxParallel)) || 4);
+  const list = Array.isArray(toolCalls) ? toolCalls : [];
+  const isParallelSafe = (tc) => {
+    if (!tc || !registry || typeof registry.get !== 'function') return false;
+    const tool = registry.get(tc.name);
+    return Boolean(tool && tool.parallelSafe === true && tool.risk === 'read');
+  };
+  const batches = [];
+  let current = null;
+  for (const tc of list) {
+    if (isParallelSafe(tc)) {
+      if (!current || current.calls.length >= limit) {
+        current = { parallel: true, calls: [] };
+        batches.push(current);
+      }
+      current.calls.push(tc);
+    } else {
+      batches.push({ parallel: false, calls: [tc] });
+      current = null;
+    }
+  }
+  return batches;
+}
+
+/**
+ * Execute tool calls in batches. `prepare(tc)` runs in original order before a
+ * batch starts (it may throw to stop the remaining calls, e.g. on stall);
+ * `invoke(prepared)` runs concurrently inside a parallel batch; `apply(prepared,
+ * result)` runs strictly in original order so events/messages/evidence stay
+ * ordered and paired by tool-call id even when calls finish out of order.
+ */
+export async function executeToolCalls({
+  toolCalls = [],
+  registry = null,
+  maxParallel = 4,
+  prepare = async (tc) => ({ tc }),
+  invoke = async (prepared) => prepared,
+  apply = async () => {},
+} = {}) {
+  const batches = planToolCallBatches(toolCalls, { registry, maxParallel });
+  for (const batch of batches) {
+    const prepared = [];
+    let failure = null;
+    for (const tc of batch.calls) {
+      try {
+        const item = await prepare(tc);
+        if (item && !item.skip) prepared.push(item);
+      } catch (err) {
+        failure = err;
+        break;
+      }
+    }
+    const results = new Array(prepared.length);
+    if (batch.parallel && prepared.length > 1) {
+      await Promise.all(prepared.map(async (item, i) => {
+        try {
+          results[i] = { ok: true, value: await invoke(item) };
+        } catch (err) {
+          results[i] = { ok: false, error: err };
+        }
+      }));
+    } else {
+      for (let i = 0; i < prepared.length; i++) {
+        try {
+          results[i] = { ok: true, value: await invoke(prepared[i]) };
+        } catch (err) {
+          results[i] = { ok: false, error: err };
+        }
+      }
+    }
+    for (let i = 0; i < prepared.length; i++) {
+      const r = results[i];
+      if (!r || r.ok !== true) throw (r && r.error) || new Error('tool call failed');
+      await apply(prepared[i], r.value);
+    }
+    if (failure) throw failure;
+  }
 }
 
 export class Agent {
@@ -285,11 +392,15 @@ export class Agent {
    * @param {boolean} [args.noExtract]
    * @param {boolean} [args.noCompact]
    */
-  async run({ sessionId, input, signal, onEvent = () => {}, onApproval, noExtract = false, noCompact = false, resumeOf = null } = {}) {
+  async run({ sessionId, input, signal, onEvent = () => {}, onApproval, noExtract = false, noCompact = false, resumeOf = null, runId = null } = {}) {
     const config = this.config;
     const provider = this.provider;
     const memory = this.memory;
     const registry = this.registry;
+    let lastProgressAt = Date.now();
+    const touchProgress = () => {
+      lastProgressAt = Date.now();
+    };
     const emit = (event) => {
       try {
         onEvent(event);
@@ -298,10 +409,31 @@ export class Agent {
       }
     };
     const abortError = () => new AgentAbortError();
+    const runController = new AbortController();
+    const runSignal = runController.signal;
+    let watchdogStop = null;
+    let watchdog = null;
+    let externalAbortListener = null;
+    const abortFailure = () => (watchdogStop
+      ? new AgentError('watchdog stop', { code: 'WATCHDOG_STOP' })
+      : abortError());
     const throwIfAborted = () => {
-      if (signal?.aborted) throw abortError();
+      if (runSignal.aborted || signal?.aborted) throw abortFailure();
     };
+    if (signal) {
+      const forwardAbort = () => {
+        if (!runController.signal.aborted) {
+          runController.abort(signal.reason ?? new AgentAbortError());
+        }
+      };
+      if (signal.aborted) forwardAbort();
+      else if (typeof signal.addEventListener === 'function') {
+        externalAbortListener = forwardAbort;
+        signal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
 
+    try {
     const textInput = typeof input === 'string' ? input.trim() : '';
     if (!textInput) throw new AgentError('输入不能为空', { code: 'EMPTY_INPUT' });
 
@@ -325,7 +457,7 @@ export class Agent {
     const approvalFn = async (req) => {
       if (!abortHandler) return false;
       try {
-        const allowed = await abortHandler({ ...req, sessionId, signal });
+        const allowed = await abortHandler({ ...req, sessionId, signal: runSignal });
         return allowed === true;
       } catch {
         return false;
@@ -352,18 +484,29 @@ export class Agent {
     let steps = 0;
     let lastVerifiedStep = 0;
     let task = null;
+    let runStartEmitted = false;
     if (typeof memory.createTask === 'function') {
       try {
         task = memory.createTask({ sessionId, goal: textInput, resumedFrom: resumeOf });
+        if (runId) {
+          emit({ type: 'run_start', runId, taskId: task?.id ?? null, sessionId });
+          runStartEmitted = true;
+        }
         emit({ type: 'task_started', taskId: task.id, goal: textInput, resumedFrom: resumeOf });
       } catch {
         task = null;
       }
     }
+    if (runId && !runStartEmitted) {
+      emit({ type: 'run_start', runId, taskId: task?.id ?? null, sessionId });
+    }
+    const progressPatch = () => ({ lastProgressAt: new Date(lastProgressAt).toISOString() });
     const safeTaskUpdate = (patch) => {
       if (!task || typeof memory.updateTask !== 'function') return;
       try {
-        task = memory.updateTask(task.id, { steps, lastVerifiedStep, evidence, reflections, ...patch }) || task;
+        task = memory.updateTask(task.id, {
+          steps, lastVerifiedStep, evidence, reflections, ...progressPatch(), ...patch,
+        }) || task;
       } catch {
         /* task log is best-effort */
       }
@@ -371,7 +514,9 @@ export class Agent {
     const finishTask = (status, patch = {}) => {
       if (!task || typeof memory.finishTask !== 'function') return;
       try {
-        task = memory.finishTask(task.id, { steps, lastVerifiedStep, evidence, reflections, ...patch, status }) || task;
+        task = memory.finishTask(task.id, {
+          steps, lastVerifiedStep, evidence, reflections, ...progressPatch(), ...patch, status,
+        }) || task;
         emit({ type: 'task_finished', taskId: task.id, status, verified: task.status === 'completed' });
       } catch {
         /* ignore */
@@ -384,15 +529,25 @@ export class Agent {
       }
       loadedSkillNames.clear();
     };
-    const reflectFailure = async ({ tool, error, summary = '', kind = 'tool_failure' }) => {
+    const reflectFailure = async ({ tool, error, summary = '', kind = 'tool_failure', risk = null }) => {
       if (!reflectionEnabled) return null;
-      const sig = `${kind}:${tool}:${String(error || '').slice(0, 120)}`;
+      const isReadStep = risk === 'read' && (kind === 'tool_failure' || kind === 'reflection_step');
+      const finalKind = isReadStep ? 'reflection_step' : kind;
+      const sig = `${finalKind}:${tool}:${String(error || '').slice(0, 120)}`;
       if (reflectedSignatures.has(sig)) return null;
       reflectedSignatures.add(sig);
       const content = summary || `任务「${truncateText(textInput, 60)}」执行工具 ${tool} 失败：${truncateText(error, 160)}。下次先核对参数与前置条件，再决定是否重试。`;
       const record = {
-        tool, kind, error: truncateText(error, 300), memoryId: null, action: 'skipped', at: new Date().toISOString(),
+        tool,
+        kind: finalKind,
+        error: truncateText(error, 300),
+        memoryId: null,
+        action: 'skipped',
+        at: new Date().toISOString(),
+        ...(finalKind === 'reflection_step' ? { reflection_step: true } : {}),
       };
+      const tags = ['task-reflection', tool];
+      if (finalKind === 'reflection_step') tags.push('reflection_step');
       try {
         if (typeof memory.proposeMemory === 'function') {
           const saved = await memory.proposeMemory({
@@ -400,7 +555,7 @@ export class Agent {
             kind: 'insight',
             importance: 0.55,
             source: 'task_reflection',
-            tags: ['task-reflection', tool],
+            tags,
             sessionId,
           });
           record.memoryId = saved?.id ?? null;
@@ -422,6 +577,39 @@ export class Agent {
       }
     })();
 
+    if (config.watchdog && config.watchdog.enabled && Number(config.watchdog.stallMs) > 0) {
+      watchdog = new Watchdog({
+        stallMs: Number(config.watchdog.stallMs),
+        intervalMs: Number(config.watchdog.intervalMs) || 5000,
+        getLastProgress: () => lastProgressAt,
+        onStall: ({ elapsedMs }) => {
+          if (watchdogStop) return;
+          const lastIso = new Date(lastProgressAt).toISOString();
+          watchdogStop = { elapsedMs, lastProgressAt: lastIso };
+          try {
+            if (typeof memory.audit === 'function') {
+              memory.audit({
+                sessionId,
+                type: 'watchdog_stop',
+                data: { taskId: task?.id ?? null, elapsedMs, lastProgressAt: lastIso },
+              });
+            }
+          } catch {
+            /* audit is best-effort */
+          }
+          try {
+            runController.abort(new AgentError('watchdog stop', { code: 'WATCHDOG_STOP' }));
+          } catch {
+            /* ignore */
+          }
+          recordSkillOutcome(false);
+          finishTask('stalled', { error: 'watchdog stop' });
+          emit({ type: 'watchdog_stop', taskId: task?.id ?? null, elapsedMs, lastProgressAt: lastIso });
+        },
+      });
+      watchdog.start();
+    }
+
     // --- 1. Persist the user message ------------------------------------------------
     memory.addMessage(sessionId, { role: 'user', content: textInput });
 
@@ -435,21 +623,109 @@ export class Agent {
     const maxInjectChars = Math.max(200, Number(config.memory?.maxInjectChars) || 4500);
     const topK = Math.max(1, Number(config.memory?.topK) || 6);
     let injected = [];
+    let spilledCount = 0;
+    let spilledIds = [];
+    let linkedIds = [];
+    let linkedInjected = [];
+    let spillInfo = { ids: [], count: 0 };
     try {
-      const found = await memory.searchMemories(textInput, { k: topK });
+      let pageResult;
+      if (typeof memory.searchMemoriesPage === 'function') {
+        try {
+          pageResult = await memory.searchMemoriesPage(textInput, { k: topK, cursor: null, linkedDepth: 1 });
+        } catch {
+          pageResult = undefined;
+        }
+      }
+      let found = [];
+      if (Array.isArray(pageResult)) {
+        found = pageResult;
+      } else if (pageResult && Array.isArray(pageResult.items)) {
+        found = pageResult.items;
+        if (Array.isArray(pageResult.linkedIds)) {
+          linkedIds = pageResult.linkedIds.filter((id) => typeof id === 'string' && id);
+        }
+      }
+      if (pageResult === undefined && typeof memory.searchMemories === 'function') {
+        const legacy = await memory.searchMemories(textInput, { k: topK });
+        if (Array.isArray(legacy)) {
+          found = legacy;
+        } else if (legacy && Array.isArray(legacy.items)) {
+          found = legacy.items;
+          if (Array.isArray(legacy.linkedIds)) {
+            linkedIds = legacy.linkedIds.filter((id) => typeof id === 'string' && id);
+          }
+        }
+      }
+      const takeSnippet = (text, max = 160) => {
+        const chars = [...String(text ?? '')];
+        return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
+      };
+      const foundIds = new Set();
+      const allItemIds = new Set();
       let used = 0;
       for (const m of found ?? []) {
-        const len = (m.content?.length ?? 0) + 40;
-        if (used + len > maxInjectChars) continue;
-        used += len;
-        injected.push(m);
+        if (!m || typeof m !== 'object') continue;
+        if (typeof m.id === 'string' && m.id) allItemIds.add(m.id);
+        const fullContent = typeof m.content === 'string' ? m.content : String(m.content ?? '');
+        const fullLen = fullContent.length + 40;
+        if (used + fullLen <= maxInjectChars) {
+          used += fullLen;
+          injected.push({ ...m, content: fullContent, truncated: false });
+          if (typeof m.id === 'string') foundIds.add(m.id);
+          continue;
+        }
+        // Over budget: inline a short summary with a recall hint and mark it spilled.
+        const snippet = takeSnippet(fullContent, 160);
+        const note = `…（已截断，完整内容可用 memory_search("${m.id}") 查询）`;
+        const shortContent = snippet + note;
+        const shortLen = shortContent.length + 40;
+        spilledCount += 1;
+        if (typeof m.id === 'string' && m.id) spilledIds.push(m.id);
+        if (used + shortLen <= maxInjectChars) {
+          used += shortLen;
+          injected.push({ ...m, content: shortContent, truncated: true, snippet });
+          if (typeof m.id === 'string') foundIds.add(m.id);
+        }
+      }
+      // Chained recall: show one-hop linked memories within remaining budget.
+      const linkedCandidates = [...new Set(linkedIds)].filter((id) => !allItemIds.has(id));
+      linkedIds = linkedCandidates;
+      if (linkedCandidates.length > 0) {
+        let linkedFound = [];
+        try {
+          if (typeof memory.getMemoriesByIds === 'function') {
+            linkedFound = await memory.getMemoriesByIds(linkedCandidates);
+          } else if (typeof memory.getMemory === 'function') {
+            linkedFound = linkedCandidates.map((id) => memory.getMemory(id)).filter(Boolean);
+          }
+        } catch {
+          linkedFound = [];
+        }
+        for (const lm of linkedFound ?? []) {
+          if (!lm || typeof lm !== 'object') continue;
+          if (typeof lm.id === 'string' && (foundIds.has(lm.id) || allItemIds.has(lm.id))) continue;
+          const fullContent = typeof lm.content === 'string' ? lm.content : String(lm.content ?? '');
+          const snippet = takeSnippet(fullContent, 160);
+          const content = snippet + (fullContent.length > 160 ? '…' : '');
+          const cost = content.length + 40;
+          if (used + cost > maxInjectChars) continue;
+          used += cost;
+          linkedInjected.push({ ...lm, content });
+          if (typeof lm.id === 'string') foundIds.add(lm.id);
+        }
       }
       if (injected.length > 0 && typeof memory.recordMemoryAccess === 'function') {
         memory.recordMemoryAccess(injected.map((m) => m.id));
       }
     } catch {
       injected = [];
+      spilledCount = 0;
+      spilledIds = [];
+      linkedIds = [];
+      linkedInjected = [];
     }
+    spillInfo = { ids: spilledIds, count: spilledCount };
     emit({
       type: 'memory_context',
       memories: injected.map((m) => ({
@@ -457,7 +733,11 @@ export class Agent {
         kind: m.kind,
         content: m.content,
         score: typeof m.score === 'number' ? m.score : 0,
+        ...(m.truncated === true ? { truncated: true } : {}),
       })),
+      spilledCount,
+      spilledIds,
+      ...(linkedIds.length > 0 ? { linkedIds } : {}),
     });
 
     // --- 3. Build working history (post-summary messages + this turn) ----------------
@@ -472,7 +752,7 @@ export class Agent {
     let history = memory.getMessages(sessionId).filter((row) => row.seq > summaryUpToSeq);
     let messages = history.map(fromRow);
 
-    const complete = makeCompleter(provider, { signal });
+    const complete = makeCompleter(provider, { signal: runSignal });
 
     const buildSystem = () =>
       buildSystemPrompt({
@@ -481,6 +761,8 @@ export class Agent {
         profileText,
         summary: summaryText,
         memories: injected,
+        linkedMemories: linkedInjected,
+        spilledCount,
         hasTools,
         skills: skillSummaries,
       });
@@ -545,6 +827,7 @@ export class Agent {
 
       steps = step;
       emit({ type: 'step_start', step });
+      touchProgress();
 
       const wireMessages = [{ role: 'system', content: buildSystem() }, ...messages.map(toWire)];
       const request = {
@@ -560,9 +843,10 @@ export class Agent {
       let stepFinish = null;
 
       try {
-        const stream = provider.chatStream(request, { signal });
+        const stream = provider.chatStream(request, { signal: runSignal });
         for await (const ev of stream) {
           throwIfAborted();
+          touchProgress();
           if (!ev || typeof ev !== 'object') continue;
           switch (ev.type) {
             case 'text-delta':
@@ -598,7 +882,7 @@ export class Agent {
           }
         }
       } catch (err) {
-        if (signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED') {
+        if (runSignal.aborted || signal?.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED') {
           if (stepText.trim()) {
             memory.addMessage(sessionId, {
               role: 'assistant',
@@ -608,6 +892,7 @@ export class Agent {
           }
           emit({ type: 'step_end', step });
           recordSkillOutcome(false);
+          if (watchdogStop) throw new AgentError('watchdog stop', { code: 'WATCHDOG_STOP' });
           finishTask('cancelled', { error: '用户取消' });
           throw abortError();
         }
@@ -615,6 +900,21 @@ export class Agent {
         recordSkillOutcome(false);
         finishTask('failed', { error: err?.message || String(err) });
         throw err;
+      }
+      if (runSignal.aborted || signal?.aborted) {
+        // The provider stopped without throwing while the run was aborted by stop()/watchdog.
+        if (stepText.trim()) {
+          memory.addMessage(sessionId, {
+            role: 'assistant',
+            content: stepText,
+            metadata: { aborted: true, step },
+          });
+        }
+        emit({ type: 'step_end', step });
+        recordSkillOutcome(false);
+        if (watchdogStop) throw new AgentError('watchdog stop', { code: 'WATCHDOG_STOP' });
+        finishTask('cancelled', { error: '用户取消' });
+        throw abortError();
       }
 
       if (stepUsage) {
@@ -676,15 +976,51 @@ export class Agent {
           emit({ type: 'step_end', step });
           throw new AgentError(message, { code: 'TASK_UNVERIFIED' });
         }
+        // Stop hooks run on the final answer before it is accepted.
+        let stopHook = { blocked: false, reasons: [] };
+        if (registry && typeof registry.runStopHooks === 'function') {
+          try {
+            const hookResult = await registry.runStopHooks(stepText);
+            if (hookResult && typeof hookResult === 'object') {
+              stopHook = {
+                blocked: hookResult.blocked === true,
+                reasons: Array.isArray(hookResult.reasons) ? hookResult.reasons.map((r) => String(r)) : [],
+              };
+            }
+          } catch (err) {
+            // Fail closed: an error while evaluating stop hooks blocks the answer.
+            stopHook = { blocked: true, reasons: [err?.message || String(err)] };
+          }
+        }
+        if (stopHook.blocked) {
+          const reasonText = stopHook.reasons.join('; ') || 'stop hook denied';
+          const message = `最终回答未通过停止检查：${reasonText}`;
+          try {
+            if (typeof memory.audit === 'function') {
+              memory.audit({
+                sessionId,
+                type: 'stop_hook_denied',
+                data: { taskId: task?.id ?? null, reasons: stopHook.reasons, message },
+              });
+            }
+          } catch {
+            /* audit is best-effort */
+          }
+          recordSkillOutcome(false);
+          finishTask('failed', { error: message, answer: stepText });
+          emit({ type: 'step_end', step });
+          throw new AgentError(message, { code: 'STOP_HOOK_DENIED' });
+        }
         finalAnswer = stepText;
         finishReason = stepFinish;
         recordSkillOutcome(true);
         finishTask('completed', { answer: stepText });
+        if (watchdog) watchdog.stop();
         emit({ type: 'step_end', step });
         break;
       }
 
-      // Persist the assistant's tool-call turn and execute tools sequentially.
+      // Persist the assistant's tool-call turn and execute tools (parallel-safe reads in batches).
       const assistantRow = memory.addMessage(sessionId, {
         role: 'assistant',
         content: stepText,
@@ -699,29 +1035,32 @@ export class Agent {
       });
 
       let abortedDuringTools = false;
-      for (let ti = 0; ti < stepToolCalls.length; ti++) {
-        const tc = stepToolCalls[ti];
-        if (abortedDuringTools || signal?.aborted) {
-          abortedDuringTools = true;
-          const cancelContent = '工具调用已取消：用户中止了本次运行。';
-          const row = memory.addMessage(sessionId, {
-            role: 'tool',
-            content: cancelContent,
-            toolCallId: tc.id,
-            name: tc.name,
-            metadata: { ok: false, cancelled: true },
-          });
-          messages.push({
-            role: 'tool',
-            content: cancelContent,
-            toolCallId: tc.id,
-            name: tc.name,
-            _seq: row?.seq,
-          });
-          continue;
+      const cancelledRow = (tc) => {
+        abortedDuringTools = true;
+        const cancelContent = '工具调用已取消：用户中止了本次运行。';
+        const row = memory.addMessage(sessionId, {
+          role: 'tool',
+          content: cancelContent,
+          toolCallId: tc.id,
+          name: tc.name,
+          metadata: { ok: false, cancelled: true },
+        });
+        messages.push({
+          role: 'tool',
+          content: cancelContent,
+          toolCallId: tc.id,
+          name: tc.name,
+          _seq: row?.seq,
+        });
+      };
+      const prepareCall = async (tc) => {
+        if (abortedDuringTools || runSignal.aborted) {
+          cancelledRow(tc);
+          return { skip: true };
         }
 
         emit({ type: 'tool_call', id: tc.id, name: tc.name, arguments: tc.arguments });
+        touchProgress();
         let parsedArgs = {};
         let parseError = null;
         if (typeof tc.arguments === 'string' && tc.arguments.trim()) {
@@ -765,27 +1104,35 @@ export class Agent {
           finishTask('stalled', { error: stallError });
           throw new AgentError(stallError, { code: 'STALLED' });
         }
-
-        let result;
+        return { tc, parsedArgs, parseError };
+      };
+      const invokeCall = async (prepared) => {
+        const { tc, parsedArgs, parseError } = prepared;
         if (parseError) {
-          result = { ok: false, output: '', error: parseError, meta: { durationMs: 0, risk: 'unknown' } };
-        } else if (!registry || !registry.has(tc.name)) {
-          result = { ok: false, output: '', error: `未知工具 "${tc.name}"`, meta: { durationMs: 0, risk: 'unknown' } };
-        } else {
-          try {
-            result = await registry.execute(tc.name, parsedArgs, {
-              sessionId,
-              signal,
-              memory,
-              workspace: this.workspace,
-              onApproval: approvalFn,
-              skills: this.skills,
-              explicitRemember,
-            });
-          } catch (err) {
-            result = { ok: false, output: '', error: err?.message || String(err), meta: { durationMs: 0, risk: 'unknown' } };
-          }
+          return { ok: false, output: '', error: parseError, meta: { durationMs: 0, risk: 'unknown' } };
         }
+        if (!registry || !registry.has(tc.name)) {
+          return { ok: false, output: '', error: `未知工具 "${tc.name}"`, meta: { durationMs: 0, risk: 'unknown' } };
+        }
+        try {
+          return await registry.execute(tc.name, parsedArgs, {
+            sessionId,
+            signal: runSignal,
+            memory,
+            workspace: this.workspace,
+            onApproval: approvalFn,
+            skills: this.skills,
+            explicitRemember,
+            spillIds: spilledIds,
+            spill: spillInfo,
+          });
+        } catch (err) {
+          return { ok: false, output: '', error: err?.message || String(err), meta: { durationMs: 0, risk: 'unknown' } };
+        }
+      };
+      const applyCall = async (prepared, rawResult) => {
+        const { tc, parsedArgs } = prepared;
+        let result = rawResult;
         if (!result || typeof result !== 'object') {
           result = { ok: false, output: '', error: '工具返回了无效结果' };
         }
@@ -831,6 +1178,7 @@ export class Agent {
         const outputText = typeof result.output === 'string' ? result.output : result.output === undefined ? '' : String(result.output);
         const errorText = result.error ? String(result.error) : '';
         const durationMs = Number(result.meta?.durationMs) || 0;
+        touchProgress();
 
         if (evidence.length >= maxEvidence) evidence.shift();
         const evidenceEntry = {
@@ -849,7 +1197,7 @@ export class Agent {
         };
         evidence.push(evidenceEntry);
         emit({ type: 'evidence', taskId: task?.id ?? null, evidence: evidenceEntry });
-        if (!ok) await reflectFailure({ tool: tc.name, error: errorText || '工具执行失败' });
+        if (!ok) await reflectFailure({ tool: tc.name, error: errorText || '工具执行失败', risk: toolRisk });
         if (ok && tc.name === 'skill_load') {
           const skillName = typeof parsedArgs.name === 'string' ? parsedArgs.name.trim() : '';
           if (skillName) loadedSkillNames.add(skillName);
@@ -896,8 +1244,17 @@ export class Agent {
             /* audit is best-effort */
           }
         }
-        if (signal?.aborted) abortedDuringTools = true;
-      }
+        if (runSignal.aborted) abortedDuringTools = true;
+      };
+
+      await executeToolCalls({
+        toolCalls: stepToolCalls,
+        registry,
+        maxParallel: Math.max(1, Math.floor(Number(ctxConfig.maxParallelToolCalls) || 4)),
+        prepare: prepareCall,
+        invoke: invokeCall,
+        apply: applyCall,
+      });
 
       const stepEvidence = evidence.filter((e) => e.step === step);
       if (stepEvidence.length > 0 && stepEvidence.every((e) => e.ok && e.verified)) {
@@ -905,8 +1262,9 @@ export class Agent {
       }
       safeTaskUpdate({ steps: step, lastVerifiedStep });
       emit({ type: 'step_end', step });
-      if (abortedDuringTools) {
+      if (abortedDuringTools || runSignal.aborted) {
         recordSkillOutcome(false);
+        if (watchdogStop) throw new AgentError('watchdog stop', { code: 'WATCHDOG_STOP' });
         finishTask('cancelled', { error: '用户取消' });
         throw abortError();
       }
@@ -974,6 +1332,88 @@ export class Agent {
       task: task ?? null,
       verification: lastVerification,
     };
+    } finally {
+      if (watchdog) watchdog.stop();
+      if (externalAbortListener && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', externalAbortListener);
+      }
+    }
+  }
+
+  /**
+   * Start a run without waiting for it. Returns `{ runId, promise }` where
+   * prompt is the run promise (resolves to the usual run result, rejects with
+   * AgentAbortError when stopped).
+   */
+  start(opts = {}) {
+    const { runId: requestedRunId = null, signal, onEvent, ...rest } = opts || {};
+    const runId = typeof requestedRunId === 'string' && requestedRunId.trim()
+      ? requestedRunId.trim()
+      : crypto.randomUUID();
+    if (!this._runs) this._runs = new Map();
+    const controller = new AbortController();
+    let externalAbortListener = null;
+    if (signal) {
+      const forwardAbort = () => {
+        if (!controller.signal.aborted) controller.abort(signal.reason ?? new AgentAbortError());
+      };
+      if (signal.aborted) forwardAbort();
+      else if (typeof signal.addEventListener === 'function') {
+        externalAbortListener = forwardAbort;
+        signal.addEventListener('abort', forwardAbort, { once: true });
+      }
+    }
+    this._runs.set(runId, { runId, controller, startedAt: Date.now() });
+    const rawPromise = this.run({
+      ...rest,
+      runId,
+      signal: controller.signal,
+      onEvent: typeof onEvent === 'function' ? onEvent : () => {},
+    });
+    // Avoid an unhandled rejection warning when stop() is called without awaiting.
+    rawPromise.catch(() => {});
+    const promise = rawPromise.finally(() => {
+      if (this._runs) this._runs.delete(runId);
+      if (externalAbortListener && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', externalAbortListener);
+      }
+    });
+    promise.catch(() => {});
+    return { runId, promise };
+  }
+
+  /**
+   * Abort one started run by runId, or all runs started with start() when
+   * runId is omitted. Returns true when at least one run was signalled.
+   */
+  stop(runId = null) {
+    if (!this._runs || this._runs.size === 0) return false;
+    if (runId !== null && runId !== undefined) {
+      const rec = this._runs.get(runId);
+      if (!rec) return false;
+      try {
+        rec.controller.abort(new AgentAbortError());
+      } catch {
+        /* ignore */
+      }
+      return true;
+    }
+    let stopped = false;
+    for (const rec of this._runs.values()) {
+      try {
+        rec.controller.abort(new AgentAbortError());
+      } catch {
+        /* ignore */
+      }
+      stopped = true;
+    }
+    return stopped;
+  }
+
+  /** List currently active runs started with start(). */
+  activeRuns() {
+    if (!this._runs) return [];
+    return [...this._runs.values()].map((r) => ({ runId: r.runId, startedAt: r.startedAt }));
   }
 
   /**

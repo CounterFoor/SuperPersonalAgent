@@ -22,7 +22,7 @@ cd SuperPersonalAgent
 npm install
 ```
 
-`npm install` 只安装 Electron 桌面外壳（devDependency），核心运行时零第三方依赖。如果 Electron 二进制下载慢或失败，见文末「Electron 下载慢 / 失败」。
+开发依赖含 Electron 桌面外壳与远程 E2EE 的 `@noble/*` 包；本地核心运行时只使用 Node 内置模块。推荐 `npm ci --ignore-scripts`。如果 Electron 二进制下载慢或失败，见文末「Electron 下载慢 / 失败」。
 
 ## 第 2 步：初始化
 
@@ -176,7 +176,13 @@ npm run serve
 # 或：node src/cli.js serve --port 8766 --open
 ```
 
-打开输出的地址（默认 `http://127.0.0.1:8765`）。支持会话列表、流式对话、审批卡片、记忆与用户档案编辑、工具查看。按 `Ctrl+C` 停止服务。
+打开输出的地址（默认 `http://127.0.0.1:8765`）。支持会话列表、流式对话、审批卡片、记忆与用户档案编辑、工具查看。同一服务在 `/m/` 提供移动端 PWA。
+
+### 手机 App（P1 实验性）
+
+- Web PWA：直接打开 `http://<本机地址>:8765/m/`。
+- 远程 E2EE：`node src/cli.js remote invite` 生成 `spa://pair?...` 邀请；`node src/cli.js remote serve --mode relay --invite <邀请>` 通过中转，或 `--mode direct --cert <pem> --key <pem>` 走 HTTPS/WSS 直连；`node src/cli.js remote relay --port 9443` 启动只转发密文的中转。邀请含 PSK，只发给自己手机，不要发公开群。
+- 跨端 App 源码 `mobile/`（uni-app + Vue 3，HarmonyOS Next / iOS / Android / H5）。本地 H5 构建：`npm --prefix mobile install` 后运行 `npm --prefix mobile run build:h5`，产物 `mobile/dist/build/h5`。原生构建需 HBuilderX/uni-app 工具链，本仓库未包含其真机构建结果。
 
 ### 桌面悬浮窗
 
@@ -265,7 +271,7 @@ SPA_HOME=/tmp/spa-test npm run doctor
 ### 测试命令怎么跑？
 
 ```bash
-npm test                      # 全部自动化测试（无需网络或 API Key；当前 139 项：137 通过，2 项仅 POSIX 权限断言在 Windows 跳过）
+npm test                      # 全部自动化测试（无需网络或 API Key；当前 255 项：Windows 253 通过、2 项仅 POSIX 权限断言跳过）
 npm run verify                # 同上，带汇总输出
 npm run test:ui               # 真实 Electron 端到端冒烟（需图形显示；Linux 无显示环境会明确跳过，退出码 2）
 npm run demo                  # 离线 mock 模型单次演示（time_now 工具调用）

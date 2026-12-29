@@ -11,7 +11,9 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 | 配置 | `src/config.js` | 目录/默认配置、`config.json`、密钥占位符解析 |
 | 记忆 | `src/memory/{index,embeddings,consolidation}.js` | SQLite 存储（会话、消息、记忆、画像、链接、审计）、向量/词法混合检索、反思抽取与摘要 |
 | 模型 | `src/providers/{index,common,openai,anthropic}.js` | 流式对话、工具调用、重试与错误归一 |
-| 工具 | `src/tools/{index,builtin}.js`、`src/skills/index.js` | 工具注册表、审批策略、参数校验、超时/截断、17 个内置工具、可执行技能库（`SkillStore`） |
+| 工具 | `src/tools/{index,builtin,hooks,jobs}.js`、`src/skills/index.js` | 工具注册表、审批策略、参数校验、超时/截断、21 个内置工具（含后台作业与 profile_patch）、Hooks/denyRules、可执行技能库（`SkillStore`） |
+| 远程与移动端 | `src/remote/*`、`src/relay/server.js`、`src/mobile/*`、`mobile/` | E2EE 网关（P-256 ECDH/ECDSA + HKDF + AES-256-GCM）、直连 WSS / 中转 Relay、WebSocket 协议、移动 PWA 与 uni-app 跨端 App（HarmonyOS Next / iOS / Android / H5） |
+| P1 核心 | `src/core/{delegator,watchdog}.js`、`src/memory/layers.js`、`src/server/{audit,stats}.js` | Router/Worker 委派、停滞看门狗、分层档案（human/persona/active_task/general）、审计与统计 |
 | MCP | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与管理器 |
 | 核心 | `src/core/agent.js` | Agentic Loop、系统提示、记忆注入、审批桥、会话持久化、压缩、自动提取 |
 | 服务 | `src/server/index.js` | 本地 HTTP + SSE API、静态资源、run/审批编排 |
@@ -22,7 +24,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 ## 1. 全局约定
 
 - 运行时：Node.js >= 22.13（开发与验证使用 Node 24.15），ESM，无构建步骤。
-- 核心运行时**零第三方依赖**，仅使用 `node:` 内置模块（`node:sqlite`、`node:test`、全局 `fetch` 等）；唯一 devDependency 是桌面壳的 Electron。
+- 核心本地运行时只使用 `node:` 内置模块（`node:sqlite`、`node:test`、全局 `fetch` 等）。`devDependencies` 含 Electron 桌面壳，以及远程 E2EE 使用的 `@noble/ciphers`、`@noble/curves`、`@noble/hashes`（v2.x）；移动端 `mobile/` 另有自己的依赖树（uni-app + Vue 3，见 `mobile/package.json`），根运行时不会加载它。
 - 跨平台目标：Windows 10/11 与 macOS；Linux 在合理范围内支持。路径与 shell 调用按 `process.platform` 分支。
 - 测试：`node:test` + `node:assert/strict`，通过 `npm test` 运行。测试必须自洽（临时目录、本地 mock 服务），不访问真实网络、不需要 API Key；仅在 POSIX 上成立的断言在 Windows 跳过。
 - 代码：小文件、清晰错误、对 I/O 防御性处理；标识符/注释以英文为主，界面与 CLI 文案为中文。
@@ -43,12 +45,21 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
     "openai": { "type": "openai-compatible", "baseUrl": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "apiKey": "env:OPENAI_API_KEY" },
     "anthropic": { "type": "anthropic", "baseUrl": "https://api.anthropic.com", "model": "claude-sonnet-4-5", "apiKey": "env:ANTHROPIC_API_KEY" }
   },
-  "context": { "maxChars": 48000, "keepRecentMessages": 10, "maxSteps": 24, "maxTokens": 2048, "temperature": 0.4, "requestTimeoutMs": 180000 },
-  "memory": { "autoExtract": true, "topK": 6, "maxInjectChars": 4500, "dedupeThreshold": 0.92, "linkThreshold": 0.55, "halfLifeDays": 30 },
+  "context": { "maxChars": 48000, "keepRecentMessages": 10, "maxSteps": 24, "maxParallelToolCalls": 4, "maxTokens": 2048, "temperature": 0.4, "requestTimeoutMs": 180000 },
+  "memory": { "autoExtract": true, "topK": 6, "maxInjectChars": 4500, "dedupeThreshold": 0.92, "linkThreshold": 0.55, "halfLifeDays": 30,
+              "governance": { "mode": "proposal", "conflictThreshold": 0.78, "defaultConfidence": 0.6 },
+              "layers": { "enabled": true, "blocks": { "human": 1200, "persona": 1200, "active_task": 800 } } },
   "embedding": { "provider": "hashed", "dims": 384, "baseUrl": "", "model": "", "apiKey": "" },
-  "tools": { "approval": "ask", "allow": [], "deny": [], "timeoutMs": 30000, "maxOutputChars": 12000, "allowOutsideWorkspace": false, "workspace": "" },
+  "tools": { "approval": "ask", "allow": [], "deny": [], "timeoutMs": 30000, "maxOutputChars": 12000, "allowOutsideWorkspace": false, "workspace": "",
+             "denyRules": [], "hooks": [], // hooks: [{ id?, event: "preToolUse"|"postToolUse"|"stop", tool?, match?, flags?, action, reason? }]
+             "jobs": { "maxJobs": 16, "maxOutputBytes": 1048576, "retentionMs": 3600000 } },
   "mcp": { "servers": {} },                   // name -> { command, args, env, cwd, timeoutMs }
   "ui": { "hotkey": "CommandOrControl+Shift+Space", "alwaysOnTop": true, "hideOnBlur": true, "width": 620, "height": 780 },
+  "watchdog": { "enabled": false, "stallMs": 120000, "intervalMs": 5000 },
+  "audit": { "maxEntries": 5000, "retentionDays": 30 },
+  "remote": { "enabled": false, "mode": "relay", "room": "", "psk": "", "relayUrl": "", "hostKeyPath": "", "devices": [],
+              "direct": { "host": "127.0.0.1", "port": 8443, "cert": "", "key": "", "allowedHosts": [] },
+              "limits": { "maxClients": 8, "maxMessageBytes": 262144, "ratePerSec": 60 } },
   "agent": { "name": "SPA", "workspace": "" } // workspace 为空时使用启动目录
 }
 ```
@@ -155,7 +166,7 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
   - 风险级：`read < write < exec < privacy < network`。`privacy` 专用于可能读取密码、令牌、验证码的 `clipboard_read`。
   - `tools.allowOutsideWorkspace` 只放宽路径限制，不是审批开关。
 - 校验与执行：未知工具、非对象参数、缺少必填键或基础类型不符 → `{ ok:false, error }`（不运行 handler）。超时 `tools.timeoutMs`（默认 30000）与调用方 `signal` 组合；异常转 `{ ok:false, error }`；handler 返回字符串则原样，否则 JSON 序列化（`undefined → ''`）；超过 `tools.maxOutputChars` 截断并附 `\n…[truncated N chars]`；`meta = { durationMs, risk, truncated? }`。
-- 内置工具（共 17 个；路径默认限制在工作区，Windows 拒绝含冒号/ADS 的路径组件）：
+- 内置工具（共 21 个；路径默认限制在工作区，Windows 拒绝含冒号/ADS 的路径组件）：
 
 | 名称 | 风险 | 参数 | 行为摘要 |
 |---|---|---|---|
@@ -163,7 +174,7 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 | `fs_write` | write | `{ path, content }` | 自动创建父目录，覆盖写入 UTF-8，返回 `{ok,path,bytes}` |
 | `fs_list` | read | `{ path?='.', depth?=2 }` | 确定性排序；depth 1–4；跳过 `node_modules`、`.git` 等 |
 | `fs_search` | read | `{ query, path?='.', regex?=false, max_results?=30 }` | 递归文本搜索，输出 `路径:行号: 内容`；跳过二进制、>1MB 文件与被忽略目录；无效正则报错 |
-| `shell_exec` | exec | `{ command, cwd?, timeout_ms? }` | Windows `powershell.exe -NoLogo -NoProfile -NonInteractive -Command`，macOS/Linux `/bin/sh -lc`；cwd 限于工作区；超时/取消终止进程树（Windows `taskkill /T /F`，POSIX 进程组） |
+| `shell_exec` | exec | `{ command, cwd?, timeout_ms?, run_in_background? }` | Windows `powershell.exe -NoLogo -NoProfile -NonInteractive -Command`，macOS/Linux `/bin/sh -lc`；cwd 限于工作区；超时/取消终止进程树（Windows `taskkill /T /F`，POSIX 进程组） |
 | `http_fetch` | network | `{ url, method?='GET', headers?, body?, timeout_ms? }` | 只允许 http(s)；返回状态、content-type 与截断正文（约 20k 字符）；默认 15s |
 | `time_now` | read | `{ timezone? }` | 本地时间 + UTC + 星期（Intl 时区可选） |
 | `clipboard_read` | privacy | `{}` | Windows `Get-Clipboard -Raw`、macOS `pbpaste`、Linux `wl-paste`/`xclip` |
@@ -176,10 +187,18 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 | `ingest_path` | write | `{ path, max_files? }` | 只递归索引文本类文件（≤512KB，跳过隐藏/`node_modules`/`.git`），约 1200 字符分块、150 overlap，`kind:'document', source:'ingest', importance:0.35, dedupe:true`；默认最多 200 个文件、300 个块；响应取消信号 |
 | `skill_list` | read | `{}` | 返回技能索引 `{ skills:[{ name, description, version, tags, ... }] }` |
 | `skill_load` | read | `{ name }` | 加载技能正文并累加 load 计数；不存在抛错 `技能不存在：<name>` |
+| `profile_patch` | write | `{ block?='human', set?, remove? }` | 按块增量更新 profile（`set` 为 key→value，`remove` 为 key 数组），受 `memory.layers` 块限额约束 |
+| `job_output` | read | `{ job_id }` | 读取后台 Shell 作业的输出快照（工具名参数为 `job_id`） |
+| `job_list` | read | `{}` | 列出当前进程内的后台作业 |
+| `job_kill` | exec | `{ job_id }` | 终止后台作业并返回输出快照 |
 
 **可执行技能库（`src/skills/index.js`）**：`SkillStore({ dir, maxSkillChars })`，方法 `async init()`、`list()`、`get(name)`、`load(name)`（同步读正文并递增 `usage.loads`）、`create({ name, description, body, version, tags, risk, whenToUse, overwrite })`、`update(name, patch)`、`remove(name)`、`async importFrom(source, { overwrite })`、`recordOutcome(name, success)`（统计 `successes`/`failures` 并持久化到 `.usage.json`，尽力写入不阻断主流程）。每个技能为 `<dir>/<name>/SKILL.md`（可选 frontmatter：`name/description/version/tags/risk/whenToUse`），内容含 `<!-- meta: {...} -->` 或纯正文均可解析；名称限制为 `^[a-z0-9][a-z0-9_-]{0,63}$`，拒绝路径穿越与符号链接逃逸。`parseSkillMarkdown` 同步导出供测试。
 
 - 任何剪贴板/写文件等操作都不把不可信文本拼接进 shell 命令行（用 `execFile`/`spawn` 参数或环境变量）。`shell_exec` 本身就是经用户批准后执行命令的能力。
+
+**后台作业、Hooks 与并行只读**
+- `JobManager`（`src/tools/jobs.js`）：`shell_exec` 传 `run_in_background:true` 时把进程放入后台，受 `tools.jobs.maxJobs`（默认 16）、`maxOutputBytes`（1MiB）与 `retentionMs`（1 小时）约束；`job_output`/`job_list`/`job_kill` 使用 `job_id`。
+- Hooks（`src/tools/hooks.js`）是确定性规则，不是改写参数的函数：`preToolUse` 动作仅 `deny`/`ask`，`postToolUse` 仅 `deny`/`flag`，`stop` 仅 `deny`/`warn`；`tools.denyRules` 按工具名与参数文本优先拒绝；只读且标记 `parallelSafe` 的工具可按 `context.maxParallelToolCalls`（默认 4）并行执行。
 
 ## 6. MCP 桥（`src/mcp/client.js`）
 
@@ -228,6 +247,26 @@ await client.close();
 - `GET /api/profile` → `{profile}`；`PUT /api/profile {key, value, importance?}` → `{entry}`；`DELETE /api/profile/:key` → `{ok:true}`。
 - `GET /api/tools` → `{tools}`；`GET /api/audit?limit=&sessionId=` → `{entries}`（limit 上限 500）。
 
+**P1 追加端点（仅这些；不存在的端点不要按文档假设）**
+- `GET /api/audit?limit=&sessionId=&type=&since=&offset=` → `{entries, total, limit, offset}`（limit 上限 500，`since` 为毫秒/ISO 可解析值）；保留策略 `config.audit` 在服务器启动与每小时内部清理，**没有** HTTP prune 端点。
+- `GET /api/stats` → 统计与遥测汇总（实现见 `src/server/stats.js`）。
+- `GET /api/jobs` → 后台作业列表；作业输出/终止通过工具 `job_output`/`job_kill`，**没有** `/api/jobs/:id/*` HTTP 端点。
+- `GET /api/skills` → 技能列表；**没有** `/api/skills/:name` 端点。
+- `POST /api/tasks {input|message, provider?}` / `GET /api/tasks?limit=&sessionId=&status=` / `GET /api/tasks/:id` → `{task, runs, run}`；**没有** PATCH/DELETE/resume HTTP 端点（恢复用 CLI `spa task resume <id>` 或远程 RPC `tasks.resume`）。
+- `GET /api/memories?q=&limit=&kind=&status=&asOf=&cursor=&scope=` 支持游标分页与时间切片（返回 `memories` 与 `nextCursor`/`linkedIds` 等，详见实现）。
+- `GET /api/profile?block=` 返回 `{profile, blocks}`；`PUT /api/profile` 接受 `block`；`profilePatch` 对应远程 RPC。
+- `/m` 与 `/m/*` 提供 `src/mobile/` 静态 PWA（`/m` 重定向 `/m/`）。
+- `POST /api/chat` 可带 `runId`（并发 run，超过上限返回 `TOO_MANY_RUNS`）与 `delegated_run`（Router/Worker 委派）。
+
+## 7.5 远程访问与移动端（P1）
+
+- **加密**：`src/remote/crypto.js` 使用 `@noble/curves` P-256 做身份签名（ECDSA）与临时 ECDH，`@noble/hashes` HKDF-SHA256 派生会话密钥，`@noble/ciphers` AES-256-GCM 加密帧；邀请包含 room、PSK、relay/direct URL 与主机公钥，配对使用 PSK 证明（`spa-pair-v1`）并做常量时间比较；帧序号与方向作为 AAD 防重放/反射。
+- **传输**：`src/remote/ws.js` 为不依赖第三方库的 WebSocket 实现；`src/remote/session.js` 做握手、心跳、帧与审计；`src/remote/gateway.js` 把本机 HTTP API 映射为 RPC 方法：`ping`、`state.get`、`sessions.list/get/create/delete`、`chat.send`、`runs.cancel`、`approvals.respond`、`memories.list/add/delete/approve/reject`、`profile.get/set/delete`、`tasks.list/get/create/resume`、`tools.list`、`skills.list`、`audit.list`、`stats.get`、`jobs.list/output/kill`；错误信息脱敏并截断（`sanitizeErrorMessage`），参数有大小上限。
+- **直连与中转**：`src/remote/direct.js` 启动 HTTPS/WSS 直连网关（默认端口 8443，需证书；`checkDirectOrigin` 校验 Host/Origin 白名单）并提供本地回环 API；`src/relay/server.js` 是只转发密文的 WebSocket 中转（房间名与大小限制；非回环监听须 TLS）；`src/remote/relay-client.js` 让主机主动连接 Relay。
+- **CLI**：`spa remote invite|serve|relay`（见 `node src/cli.js remote --help`）。邀请含 PSK，只应通过可信渠道发给自己的手机。
+- **移动端**：`src/mobile/` 是 `/m/` 提供的 PWA（`app.js`、`protocol.js`、`sw.js`、manifest）；`mobile/` 是 uni-app 跨端 App（Vue 3 + Vite，页面见 `mobile/pages.json`，H5 构建 `npm --prefix mobile run build:h5`，产物在 `mobile/dist/build/h5`）。原生 HarmonyOS Next / iOS / Android 未在本机真机构建验证；H5 只验证构建成功，未做真实浏览器交互验证。
+- **限制**：远程网关默认关闭（`remote.enabled:false`）；真实公网 Relay、真实 CA 证书与真实设备网络未测试；见 `docs/SECURITY.md`。
+
 ## 8. Web UI（`src/web/*`）
 
 纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
@@ -257,7 +296,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：11 个测试文件、139 个用例（config 9、memory 11、memory_extras 10、providers 18、tools 18、mcp 11、agent 15、cli 13、server 12、skills 16、features 6）；Windows 上 POSIX 权限断言跳过 2 项。
+- `npm test`：覆盖本地核心 + P1 + 远程/移动端共 15 个测试文件、255 个用例（Windows 上 253 通过、2 项 POSIX 权限断言跳过；其他平台 255 通过）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

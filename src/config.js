@@ -45,6 +45,7 @@ export function defaultConfig() {
       maxChars: 48000,
       keepRecentMessages: 10,
       maxSteps: 24,
+      maxParallelToolCalls: 4,
       maxTokens: 2048,
       temperature: 0.4,
       requestTimeoutMs: 180000,
@@ -61,6 +62,10 @@ export function defaultConfig() {
         conflictThreshold: 0.78,
         defaultConfidence: 0.6,
       },
+      layers: {
+        enabled: true,
+        blocks: { human: 1200, persona: 1200, active_task: 800 },
+      },
     },
     task: {
       verification: true,
@@ -69,6 +74,8 @@ export function defaultConfig() {
       maxRepairAttempts: 1,
       maxEvidence: 200,
     },
+    watchdog: { enabled: false, stallMs: 120000, intervalMs: 5000 },
+    audit: { maxEntries: 5000, retentionDays: 30 },
     skills: { dir: '' },
     embedding: { provider: 'hashed', dims: 384, model: '', baseUrl: '', apiKey: '' },
     tools: {
@@ -79,6 +86,9 @@ export function defaultConfig() {
       maxOutputChars: 12000,
       allowOutsideWorkspace: false,
       workspace: '',
+      hooks: { preToolUse: [], postToolUse: [], stop: [] },
+      denyRules: [],
+      jobs: { maxJobs: 16, maxOutputBytes: 1048576, retentionMs: 3600000 },
     },
     mcp: { servers: {} },
     ui: {
@@ -89,6 +99,17 @@ export function defaultConfig() {
       height: 780,
     },
     agent: { name: 'SPA', workspace: '' },
+    remote: {
+      enabled: false,
+      mode: 'relay',
+      room: '',
+      psk: '',
+      relayUrl: '',
+      hostKeyPath: '',
+      devices: [],
+      direct: { host: '127.0.0.1', port: 8443, cert: '', key: '', allowedHosts: [] },
+      limits: { maxClients: 8, maxMessageBytes: 262144, ratePerSec: 60 },
+    },
   };
 }
 
@@ -173,7 +194,7 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   const config = deepMerge(defaultConfig(), fileConfig);
 
   // Light shape validation — helpful errors instead of cryptic crashes later.
-  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills']) {
+  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote']) {
     if (!isPlainObject(config[key])) throw new ConfigError(`配置项 "${key}" 必须是对象`);
   }
   if (!isPlainObject(config.mcp.servers)) throw new ConfigError('配置项 "mcp.servers" 必须是对象');

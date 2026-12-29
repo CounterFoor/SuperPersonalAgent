@@ -143,11 +143,19 @@ if (pkg) {
   check(Array.isArray(pkg.keywords) && pkg.keywords.includes('mcp'), 'package.json keywords should include mcp');
 
   // Every `npm run X` mentioned in user-facing Markdown must be a real script.
+  // Docs under mobile/ use mobile/package.json (its own uni-app toolchain);
+  // every other document uses the root package.json.
+  let mobileScripts = null;
+  try {
+    mobileScripts = JSON.parse(readUtf8(path.join(root, 'mobile', 'package.json'))).scripts || {};
+  } catch { /* mobile app is optional in older checkouts */ }
   const mdFiles = walk(root).filter((f) => f.endsWith('.md') && path.basename(f) !== 'AGENTS.md');
   for (const file of mdFiles) {
     const text = stripFences(readUtf8(file));
+    const fileRel = rel(file).replace(/\\/g, '/');
+    const fileScripts = fileRel.startsWith('mobile/') && mobileScripts ? mobileScripts : scripts;
     for (const match of text.matchAll(/npm run ([A-Za-z0-9:_-]+)/g)) {
-      check(Boolean(scripts[match[1]]), `${rel(file)} references unknown npm script: npm run ${match[1]}`);
+      check(Boolean(fileScripts[match[1]]), `${rel(file)} references unknown npm script: npm run ${match[1]}`);
     }
   }
 }

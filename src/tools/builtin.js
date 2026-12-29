@@ -230,15 +230,17 @@ async function collectIngestFiles(root, maxFiles, ignored) {
   return { files, truncated };
 }
 
-/** Build the 15 built-in tools. All paths are relative to ctx.workspace. */
-export function createBuiltinTools({ workspace = '', memory = null, config = {}, fetchImpl = fetch } = {}) {
-  const defaults = { workspace, memory, config, fetchImpl };
+/** Build the 21 built-in tools. All paths are relative to ctx.workspace. */
+export function createBuiltinTools({ workspace = '', memory = null, config = {}, fetchImpl = fetch, jobManager = null } = {}) {
+  const defaults = { workspace, memory, config, fetchImpl, jobManager };
+  const resolveJobManager = (ctx) => jobManager || ctx?.jobManager || null;
 
   const tools = [
     {
       name: 'fs_read',
       description: '读取工作区内的文本文件，按行号输出（NNN| 内容）。默认最多 400 行，最多 800 行，单次最多读取 128KB。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {
@@ -279,6 +281,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'fs_write',
       description: '将 UTF-8 文本写入工作区内的文件；自动创建父目录，覆盖已有文件。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -298,6 +301,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'fs_list',
       description: '列出工作区内的文件与目录（确定性排序），自动跳过 node_modules 与 .git。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {
@@ -334,6 +338,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'fs_search',
       description: '在工作区内递归搜索文本内容，输出 "路径:行号: 内容"。跳过 .git、node_modules、隐藏目录、二进制文件及超过 1MB 的文件。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {
@@ -395,12 +400,14 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'shell_exec',
       description: '在工作区内执行一条 shell 命令（受审批策略控制）。Windows 使用 powershell.exe，macOS/Linux 使用 /bin/sh -lc。返回 stdout、stderr 与退出码。',
       risk: 'exec',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
           command: { type: 'string', description: '要执行的命令字符串' },
           cwd: { type: 'string', description: '工作目录（相对工作区），默认工作区根目录' },
           timeout_ms: { type: 'integer', description: '命令超时毫秒数，默认 30000', minimum: 100 },
+          run_in_background: { type: 'boolean', description: '为 true 时在后台启动命令并立即返回 {jobId, status:"running"}，之后用 job_output / job_kill 查看或终止', default: false },
         },
         required: ['command'],
       },
@@ -408,14 +415,26 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
         const { resolved } = await resolveSafePath(args.cwd ?? '.', ctx, defaults);
         const stat = await fs.stat(resolved);
         if (!stat.isDirectory()) throw new Error(`工作目录 "${args.cwd}" 不存在或不是目录`);
+        const timeoutMs = Number.isInteger(args.timeout_ms) && args.timeout_ms > 0
+          ? args.timeout_ms
+          : Number(ctx?.config?.tools?.timeoutMs ?? 30000);
+        if (args.run_in_background === true) {
+          const manager = resolveJobManager(ctx);
+          if (!manager || typeof manager.create !== 'function') {
+            throw new Error('后台作业不可用：未配置 JobManager');
+          }
+          return manager.create({
+            command: args.command,
+            cwd: resolved,
+            timeoutMs,
+            ownerSessionId: ctx?.sessionId,
+          });
+        }
         const isWin = process.platform === 'win32';
         const command = isWin ? 'powershell.exe' : '/bin/sh';
         const commandArgs = isWin
           ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', args.command]
           : ['-lc', args.command];
-        const timeoutMs = Number.isInteger(args.timeout_ms) && args.timeout_ms > 0
-          ? args.timeout_ms
-          : Number(ctx?.config?.tools?.timeoutMs ?? 30000);
         const res = await runChild(command, commandArgs, {
           cwd: resolved,
           timeoutMs,
@@ -434,6 +453,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'http_fetch',
       description: '发起 http/https 网络请求，返回状态码、Content-Type 与正文（最多约 20,000 字符）。',
       risk: 'network',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -524,6 +544,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'time_now',
       description: '获取当前日期、时间、UTC 时间与星期；可指定 IANA 时区（如 Asia/Shanghai、America/New_York）。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {
@@ -567,6 +588,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'clipboard_read',
       description: '读取系统剪贴板文本（隐私风险：剪贴板可能包含密码、令牌或验证码，内容可能被发送给模型提供方，需用户批准）。Windows 使用 Get-Clipboard，macOS 使用 pbpaste，Linux 使用 wl-paste / xclip。',
       risk: 'privacy',
+      parallelSafe: false,
       parameters: { type: 'object', properties: {} },
       handler: async () => {
         const isWin = process.platform === 'win32';
@@ -596,6 +618,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'clipboard_write',
       description: '将文本安全写入系统剪贴板（通过 stdin 传递，不拼接命令行）。Windows 使用 Set-Clipboard，macOS 使用 pbcopy，Linux 使用 wl-copy / xclip。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -650,6 +673,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'memory_search',
       description: '在长期记忆中按语义与关键词检索相关条目，返回 [id] (kind, importance, score) 内容。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {
@@ -674,6 +698,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'memory_remember',
       description: '把一条长期事实、偏好或洞察写入记忆库（自动去重与关联）。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -709,6 +734,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'memory_forget',
       description: '按 ID 从记忆库中永久删除一条记忆。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -727,6 +753,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'skill_list',
       description: '列出本地技能库中已安装的技能（名称、描述、标签、使用统计）。',
       risk: 'read',
+      parallelSafe: true,
       parameters: {
         type: 'object',
         properties: {},
@@ -742,6 +769,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'skill_load',
       description: '按名称加载一个本地技能的完整说明，然后按其中的步骤执行任务。',
       risk: 'read',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -761,6 +789,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'profile_set',
       description: '设置或更新用户核心档案中的一项（值为空字符串时删除该键）。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -787,6 +816,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'profile_get',
       description: '读取用户核心档案的全部条目（"键: 值" 格式）。',
       risk: 'read',
+      parallelSafe: true,
       parameters: { type: 'object', properties: {} },
       handler: async (_args, ctx) => {
         const memory = requireMemory(ctx);
@@ -798,6 +828,7 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       name: 'ingest_path',
       description: '递归导入工作区内的文本类文件到长期记忆（分块约 1200 字符、重叠 150 字符），跳过隐藏文件与 node_modules/.git。',
       risk: 'write',
+      parallelSafe: false,
       parameters: {
         type: 'object',
         properties: {
@@ -853,6 +884,88 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
         }
         abortIfNeeded(ctx?.signal);
         return { files, chunks, path: rel };
+      },
+    },
+    {
+      name: 'profile_patch',
+      description: '按块批量更新用户核心档案：可一次设置多个键（set）并删除若干键（remove）。可选块：human / persona / active_task / general。',
+      risk: 'write',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          block: { type: 'string', description: '档案块，默认沿用现有条目块或 human', enum: ['human', 'persona', 'active_task', 'general'] },
+          set: { type: 'object', description: '要设置或更新的键值对，例如 {"称呼":"老板"}' },
+          remove: { type: 'array', description: '要删除的键名数组', items: { type: 'string' } },
+        },
+      },
+      handler: async (args, ctx) => {
+        const memory = requireMemory(ctx);
+        if (typeof memory.profilePatch !== 'function') throw new Error('memory.profilePatch 不可用');
+        const payload = {};
+        if (args.block !== undefined) payload.block = args.block;
+        if (args.set !== undefined) payload.set = args.set;
+        if (args.remove !== undefined) payload.remove = args.remove;
+        return memory.profilePatch(payload);
+      },
+    },
+    {
+      name: 'job_output',
+      description: '读取一个后台作业的当前状态与输出（jobId、status、exitCode、stdout、stderr、truncated、startedAt、endedAt）。',
+      risk: 'read',
+      parallelSafe: true,
+      parameters: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', description: '后台作业 ID（由 shell_exec run_in_background 或 job_list 返回）' },
+        },
+        required: ['job_id'],
+      },
+      handler: async (args, ctx) => {
+        const manager = resolveJobManager(ctx);
+        if (!manager || typeof manager.getOutput !== 'function') {
+          throw new Error('后台作业不可用：未配置 JobManager');
+        }
+        const output = manager.getOutput(args.job_id);
+        if (!output) throw new Error(`后台作业不存在: ${args.job_id}`);
+        return output;
+      },
+    },
+    {
+      name: 'job_list',
+      description: '列出当前所有后台作业（含状态、命令、工作目录、退出码与截断标记）。',
+      risk: 'read',
+      parallelSafe: true,
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      handler: async (_args, ctx) => {
+        const manager = resolveJobManager(ctx);
+        if (!manager || typeof manager.list !== 'function') return { jobs: [] };
+        return { jobs: manager.list() };
+      },
+    },
+    {
+      name: 'job_kill',
+      description: '终止一个后台作业及其整个进程树（exec 风险，按审批策略处理）。',
+      risk: 'exec',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          job_id: { type: 'string', description: '要终止的后台作业 ID' },
+        },
+        required: ['job_id'],
+      },
+      handler: async (args, ctx) => {
+        const manager = resolveJobManager(ctx);
+        if (!manager || typeof manager.kill !== 'function') {
+          throw new Error('后台作业不可用：未配置 JobManager');
+        }
+        const result = manager.kill(args.job_id);
+        if (!result) throw new Error(`后台作业不存在: ${args.job_id}`);
+        return result;
       },
     },
   ];

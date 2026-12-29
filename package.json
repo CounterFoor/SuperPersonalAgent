@@ -34,6 +34,9 @@
     "verify": "node scripts/verify.mjs"
   },
   "devDependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
     "electron": "^45.8.2"
   }
 }

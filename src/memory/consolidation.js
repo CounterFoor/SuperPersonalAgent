@@ -86,7 +86,9 @@ function parseExtraction(raw) {
   const candidates = jsonCandidates(raw);
   for (const value of candidates) {
     if (value && typeof value === 'object' && !Array.isArray(value) &&
-        (Array.isArray(value.memories) || Array.isArray(value.profile))) {
+        (Array.isArray(value.memories) || Array.isArray(value.profile)
+          || (value.profile && typeof value.profile === 'object' && !Array.isArray(value.profile))
+          || Array.isArray(value.operations) || Array.isArray(value.ops))) {
       return value;
     }
   }
@@ -122,6 +124,24 @@ function errMessage(err) {
   return err instanceof Error ? err.message : String(err);
 }
 
+function optionalIso(value, maxChars = 80) {
+  return typeof value === 'string' && value.trim() ? value.trim().slice(0, maxChars) : undefined;
+}
+
+function withValidity(payload, item) {
+  const out = { ...payload };
+  const validFrom = optionalIso(item.validFrom);
+  const validTo = optionalIso(item.validTo);
+  if (validFrom !== undefined) out.validFrom = validFrom;
+  if (validTo !== undefined) out.validTo = validTo;
+  return out;
+}
+
+function normalizedKind(value) {
+  const kind = String(value || '').toLowerCase();
+  return ALLOWED_KINDS.has(kind) ? kind : 'fact';
+}
+
 /**
  * Extract durable memories and profile updates from a single exchange.
  * Never throws; all failures are collected in `errors`.
@@ -136,7 +156,7 @@ export async function extractMemories({
   config = {},
   propose = false,
 } = {}) {
-  const result = { memories: [], profile: [], errors: [] };
+  const result = { memories: [], profile: [], errors: [], operations: [], invalidated: [] };
   if (typeof complete !== 'function') {
     result.errors.push('缺少 complete 函数');
     return result;
@@ -160,24 +180,31 @@ export async function extractMemories({
     const parsed = parseExtraction(raw);
 
     const rawMemories = Array.isArray(parsed.memories) ? parsed.memories : [];
-    const rawProfile = Array.isArray(parsed.profile) ? parsed.profile : [];
+    const rawProfile = Array.isArray(parsed.profile)
+      ? parsed.profile
+      : (parsed.profile && typeof parsed.profile === 'object'
+        ? Object.entries(parsed.profile).map(([key, value]) => (
+          value && typeof value === 'object' ? { key, ...value } : { key, value }
+        ))
+        : []);
+    const rawOperations = Array.isArray(parsed.operations)
+      ? parsed.operations
+      : (Array.isArray(parsed.ops) ? parsed.ops : []);
 
     for (const item of rawMemories.slice(0, MAX_MEMORIES)) {
       if (!item || typeof item !== 'object') continue;
       const content = cleanText(item.content, 2000);
       if (!content) continue;
-      const kind = ALLOWED_KINDS.has(String(item.kind || '').toLowerCase())
-        ? String(item.kind).toLowerCase()
-        : 'fact';
+      const kind = normalizedKind(item.kind);
       const importance = clampImportance(item.importance, 0.5);
       try {
-        const payload = {
+        const payload = withValidity({
           content,
           kind,
           importance,
           source: 'reflection',
           sessionId,
-        };
+        }, item);
         const saved = propose && typeof memory.proposeMemory === 'function'
           ? await memory.proposeMemory({ ...payload, confidence: importance })
           : await memory.addMemory(payload);
@@ -204,6 +231,199 @@ export async function extractMemories({
         });
       } catch (err) {
         result.errors.push(`保存用户档案失败: ${errMessage(err)}`);
+      }
+    }
+
+    const saveNew = async (payload, importance) => {
+      if (propose && memory && typeof memory.proposeMemory === 'function') {
+        return memory.proposeMemory({ ...payload, confidence: importance });
+      }
+      return memory.addMemory(payload);
+    };
+
+    for (const item of rawOperations.slice(0, 50)) {
+      if (!item || typeof item !== 'object') continue;
+      const op = typeof item.op === 'string' ? item.op.trim().toLowerCase() : '';
+      const targetId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null;
+      try {
+        if (op === 'add') {
+          const content = cleanText(item.content, 2000);
+          if (!content) {
+            result.operations.push({ op, id: null, skipped: 'empty_content' });
+            continue;
+          }
+          const kind = normalizedKind(item.kind);
+          const importance = clampImportance(item.importance, 0.5);
+          const saved = await saveNew(withValidity({
+            content, kind, importance, source: 'reflection', sessionId,
+          }, item), importance);
+          result.memories.push(saved);
+          result.operations.push({
+            op, id: saved?.id ?? null, action: saved?.action ?? null, memory: saved?.memory ?? null,
+          });
+        } else if (op === 'update') {
+          const content = cleanText(item.content, 2000);
+          if (!targetId || !content) {
+            result.operations.push({ op, id: targetId, skipped: !targetId ? 'missing_id' : 'empty_content' });
+            continue;
+          }
+          const kind = item.kind === undefined || item.kind === null || item.kind === ''
+            ? undefined
+            : normalizedKind(item.kind);
+          const importance = item.importance === undefined || item.importance === null || item.importance === ''
+            ? undefined
+            : clampImportance(item.importance, 0.5);
+          if (propose && memory && typeof memory.proposeMemory === 'function') {
+            const reason = `update:${targetId}`;
+            const current = typeof memory.getMemory === 'function' ? memory.getMemory(targetId) : null;
+            const proposalKind = kind || (current && ALLOWED_KINDS.has(current.kind) ? current.kind : 'fact');
+            const proposalImportance = importance === undefined
+              ? (current && Number.isFinite(Number(current.importance)) ? Number(current.importance) : 0.5)
+              : importance;
+            const saved = await memory.proposeMemory(withValidity({
+              content,
+              kind: proposalKind,
+              importance: proposalImportance,
+              source: 'reflection',
+              sessionId,
+              conflictWith: [targetId],
+              reason,
+              confidence: proposalImportance,
+            }, item));
+            result.memories.push(saved);
+            result.operations.push({
+              op,
+              id: saved?.id ?? null,
+              replaces: targetId,
+              conflictWith: [targetId],
+              reason,
+              action: saved?.action ?? null,
+              memory: saved?.memory ?? null,
+            });
+          } else if (memory && typeof memory.updateMemory === 'function') {
+            const base = { content };
+            if (kind !== undefined) base.kind = kind;
+            if (importance !== undefined) base.importance = importance;
+            const patch = withValidity(base, item);
+            const updated = await memory.updateMemory(targetId, patch);
+            if (!updated) {
+              result.errors.push(`更新记忆失败: 未找到 ${targetId}`);
+              result.operations.push({ op, id: targetId, error: 'not_found' });
+              continue;
+            }
+            result.memories.push({ id: targetId, action: 'updated', memory: updated });
+            result.operations.push({ op, id: targetId, replaces: targetId, action: 'updated', memory: updated });
+          } else {
+            const saved = await saveNew(withValidity({
+              content, kind, importance, source: 'reflection', sessionId,
+            }, item), importance);
+            result.memories.push(saved);
+            result.operations.push({
+              op, id: saved?.id ?? null, replaces: targetId, fallback: 'add', action: saved?.action ?? null,
+            });
+          }
+        } else if (op === 'invalidate') {
+          if (!targetId) {
+            result.operations.push({ op, id: null, skipped: 'missing_id' });
+            continue;
+          }
+          const reason = typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim().slice(0, 500) : 'invalidated';
+          const validTo = optionalIso(item.validTo) || new Date().toISOString();
+          let ok = true;
+          if (memory && typeof memory.updateMemory === 'function') {
+            const updated = await memory.updateMemory(targetId, { validTo, supersededReason: reason });
+            ok = Boolean(updated);
+          } else if (memory && typeof memory.supersedeMemory === 'function') {
+            const res = await memory.supersedeMemory(targetId, null, reason);
+            ok = res !== false;
+          } else {
+            ok = false;
+          }
+          if (!ok) {
+            result.errors.push(`使记忆失效失败: 未找到 ${targetId}`);
+            result.operations.push({ op, id: targetId, error: 'not_found' });
+            continue;
+          }
+          result.invalidated.push({ id: targetId, validTo, reason });
+          result.operations.push({ op, id: targetId, validTo, reason });
+        } else if (op === 'supersede') {
+          const oldId = targetId || (typeof item.oldId === 'string' && item.oldId.trim() ? item.oldId.trim() : null);
+          if (!oldId) {
+            result.operations.push({ op, id: null, skipped: 'missing_id' });
+            continue;
+          }
+          const reason = typeof item.reason === 'string' && item.reason.trim() ? item.reason.trim().slice(0, 500) : `superseded by ${item.newId || ''}`.trim();
+          let newId = typeof item.newId === 'string' && item.newId.trim() ? item.newId.trim() : null;
+          let created = null;
+          const content = cleanText(item.content, 2000);
+          if (!newId && content) {
+            const kind = normalizedKind(item.kind);
+            const importance = clampImportance(item.importance, 0.5);
+            created = await saveNew(withValidity({
+              content, kind, importance, source: 'reflection', sessionId,
+            }, item), importance);
+            if (created) result.memories.push(created);
+            newId = created?.id ?? null;
+          }
+          let ok = true;
+          if (!newId) {
+            ok = false;
+          } else if (memory && typeof memory.supersedeMemory === 'function') {
+            const res = await memory.supersedeMemory(oldId, newId, reason);
+            ok = res !== false;
+          } else if (memory && typeof memory.updateMemory === 'function') {
+            const updated = await memory.updateMemory(oldId, { supersededBy: newId, supersededReason: reason });
+            ok = Boolean(updated);
+          } else {
+            ok = false;
+          }
+          if (!ok) {
+            result.errors.push(`替换记忆失败: ${oldId}`);
+            result.operations.push({ op, id: oldId, newId, error: 'failed' });
+            continue;
+          }
+          result.invalidated.push({ id: oldId, supersededBy: newId, reason });
+          result.operations.push({ op, id: oldId, newId, reason, createdId: created?.id ?? undefined });
+        } else {
+          result.errors.push(`未知记忆操作: ${op || '(empty)'}`);
+          result.operations.push({ op, id: targetId, error: 'unknown_op' });
+        }
+      } catch (err) {
+        result.errors.push(`记忆操作失败(${op || 'unknown'}): ${errMessage(err)}`);
+        result.operations.push({ op, id: targetId, error: errMessage(err) });
+      }
+    }
+
+    // Legacy format: { memories, profile, invalidate: [id | { id, validTo?, reason? }] }
+    const legacyInvalidate = Array.isArray(parsed.invalidate) ? parsed.invalidate : [];
+    for (const item of legacyInvalidate.slice(0, 50)) {
+      const targetId = typeof item === 'string' && item.trim()
+        ? item.trim()
+        : (item && typeof item === 'object' && typeof item.id === 'string' && item.id.trim() ? item.id.trim() : null);
+      if (!targetId) continue;
+      try {
+        const reason = item && typeof item === 'object' && typeof item.reason === 'string' && item.reason.trim()
+          ? item.reason.trim().slice(0, 500)
+          : 'invalidated';
+        const validTo = (item && typeof item === 'object' && optionalIso(item.validTo)) || new Date().toISOString();
+        let ok = true;
+        if (memory && typeof memory.updateMemory === 'function') {
+          const updated = await memory.updateMemory(targetId, { validTo, supersededReason: reason });
+          ok = Boolean(updated);
+        } else if (memory && typeof memory.supersedeMemory === 'function') {
+          const res = await memory.supersedeMemory(targetId, null, reason);
+          ok = res !== false;
+        } else {
+          ok = false;
+        }
+        if (!ok) {
+          result.errors.push(`使记忆失效失败: 未找到 ${targetId}`);
+          continue;
+        }
+        result.invalidated.push({ id: targetId, validTo, reason });
+        result.operations.push({ op: 'invalidate', id: targetId, validTo, reason, legacy: true });
+      } catch (err) {
+        result.errors.push(`使记忆失效失败: ${errMessage(err)}`);
       }
     }
   } catch (err) {

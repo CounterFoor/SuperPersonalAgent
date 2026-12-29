@@ -29,6 +29,17 @@ import { McpManager } from './mcp/client.js';
 import { Agent } from './core/agent.js';
 import { startServer } from './server/index.js';
 import { SkillStore } from './skills/index.js';
+import {
+  createInvite,
+  encodeInvite,
+  encodeInviteFragment,
+  decodeInvite,
+  loadOrCreateHostIdentity,
+} from './remote/crypto.js';
+import { resolveHostKeyPath } from './remote/devices.js';
+import { startDirectRemote } from './remote/direct.js';
+import { startRelayClient } from './remote/relay-client.js';
+import { startRelay } from './relay/server.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -256,6 +267,9 @@ function printHelp() {
   out('  spa ask "<问题>" [--json]    单次提问（支持管道输入、--session、--provider、--yes）');
   out('  spa serve [--port N] [--open] 启动本地 API + Web 界面（默认 http://127.0.0.1:8765）');
   out('  spa desktop                  打开系统级悬浮会话框（Electron，全局快捷键）');
+  out('  spa remote invite [--relay wss://...] [--direct wss://...]  生成手机配对邀请（spa://pair?d=...）');
+  out('  spa remote serve [--mode relay|direct|both] [--invite <邀请>]  启动本地 API 与远程安全网关（E2EE）');
+  out('  spa remote relay [--host 127.0.0.1] [--port 9443] [--cert a.pem --key b.pem]  启动仅转发的公网中转');
   out('');
   out(bold('记忆管理'));
   out('  spa memory list [--kind fact] [--limit 20]');
@@ -1310,6 +1324,174 @@ async function cmdTasks(positional, flags) {
 }
 
 // ---------------------------------------------------------------------------
+// remote: E2EE mobile access (invite / serve / relay)
+// ---------------------------------------------------------------------------
+async function cmdRemote(positional, flags) {
+  const sub = positional[0] || 'help';
+  const home = path.resolve(flags.home || resolveHome());
+  ensureHome(home);
+  const config = loadConfig({ home, env: process.env });
+  if (sub === 'help' || flagBool(flags.help)) {
+    out(bold('spa remote — 远程移动端安全访问'));
+    out('  spa remote invite [--relay <wss://...>] [--direct <wss://...>] [--room <id>] [--psk <key>] [--json]');
+    out('      生成配对邀请，输出 spa://pair?d=... 与 #pair=... 片段（含 E2EE PSK）。');
+    out('  spa remote serve [--mode relay|direct|both] [--invite <邀请>] [--relay <wss://...>] [--room <id>] [--psk <key>]');
+    out('      [--cert <pem路径> --key <pem路径>] [--direct-host <host>] [--direct-port <n>] [--allowed-hosts a,b]');
+    out('      [--public-host <host>] [--local-port <n>] [--local-only]');
+    out('      启动回环本地 API（随机端口）、E2EE 远程网关；中转模式连 relay，直连模式监听 HTTPS/WSS。');
+    out('  spa remote relay [--host 127.0.0.1] [--port 9443] [--cert <pem> --key <pem>]');
+    out('      启动只转发不解析内容的 WebSocket 中转（非回环监听必须配置 TLS 证书）。');
+    out(dim('  安全说明：邀请与 PSK 只发给自己的手机；通过独立可信渠道传输，不要发到公开群聊。'));
+    return;
+  }
+  if (sub === 'invite') {
+    const identity = loadOrCreateHostIdentity(resolveHostKeyPath(config, flags.hostKey));
+    const relayUrl = typeof flags.relay === 'string' ? flags.relay : (config.remote?.relayUrl || '');
+    const directUrl = typeof flags.direct === 'string' ? flags.direct : '';
+    const invite = createInvite({
+      ...(typeof flags.room === 'string' ? { room: flags.room } : (config.remote?.room ? { room: config.remote.room } : {})),
+      ...(typeof flags.psk === 'string' ? { psk: flags.psk } : (config.remote?.psk ? { psk: config.remote.psk } : {})),
+      ...(relayUrl ? { relayUrl } : {}),
+      ...(directUrl ? { directUrl } : {}),
+      hostPub: identity.hostPub,
+    });
+    const uri = encodeInvite(invite);
+    if (flagBool(flags.json)) {
+      out(JSON.stringify({ invite, uri, fragment: encodeInviteFragment(invite) }, null, 2));
+      return;
+    }
+    out(bold('SPA 手机配对邀请（请通过可信渠道发给自己的手机，不要公开发布）'));
+    out(uri);
+    out('');
+    if (relayUrl) out(dim(`中转：${relayUrl}`));
+    if (directUrl) out(dim(`直连：${directUrl}`));
+    out(dim('把上面整条 spa://pair?d=... 复制/发送到手机的 SPA 移动端（或在浏览器打开主机 /m/ 页面后粘贴）。'));
+    return;
+  }
+  if (sub === 'relay') {
+    const port = flags.port !== undefined ? Number(flags.port) : 9443;
+    const host = typeof flags.host === 'string' ? flags.host : '127.0.0.1';
+    const relay = await startRelay({
+      host,
+      port,
+      cert: typeof flags.cert === 'string' ? flags.cert : null,
+      key: typeof flags.key === 'string' ? flags.key : null,
+    });
+    out(bold(`SPA 中转已启动：${relay.url || `ws://${host}:${relay.port || port}/ws`}`));
+    out(dim('中转只按 room 转发密文帧，不持有密钥；按 Ctrl+C 停止。'));
+    const shutdown = async () => {
+      try { await relay.close(); } finally { process.exit(0); }
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    await new Promise(() => {});
+    return;
+  }
+  if (sub === 'serve') {
+    let invite = null;
+    const inviteInput = typeof flags.invite === 'string' ? flags.invite : (process.env.SPA_REMOTE_INVITE || '');
+    if (inviteInput) invite = decodeInvite(inviteInput);
+    const relayUrl = (typeof flags.relay === 'string' ? flags.relay : '') || invite?.relayUrl || config.remote?.relayUrl || '';
+    const room = (typeof flags.room === 'string' ? flags.room : '') || invite?.room || config.remote?.room || '';
+    const psk = (typeof flags.psk === 'string' ? flags.psk : '') || invite?.psk || config.remote?.psk || '';
+    const cert = typeof flags.cert === 'string' ? flags.cert : (config.remote?.direct?.cert || '');
+    const key = typeof flags.key === 'string' ? flags.key : (config.remote?.direct?.key || '');
+    let mode = typeof flags.mode === 'string' ? flags.mode : '';
+    if (!['relay', 'direct', 'both'].includes(mode)) {
+      if (relayUrl) mode = 'relay';
+      else if (cert && key) mode = 'direct';
+      else mode = '';
+    }
+    if (!mode) {
+      throw new Error('未指定远程模式：请用 --relay <wss://...>（中转）或 --cert/--key（直连 TLS），或 --invite');
+    }
+    const identity = loadOrCreateHostIdentity(resolveHostKeyPath(config, flags.hostKey));
+    if (invite && invite.hostPub !== identity.hostPub) {
+      throw new Error('邀请中的 hostPub 与当前主机身份密钥不匹配，拒绝使用该邀请');
+    }
+    const localPort = flags.localPort !== undefined ? Number(flags.localPort) : 0;
+    const srv = await startServer({
+      home,
+      host: '127.0.0.1',
+      port: localPort,
+      silent: true,
+    });
+    const embedder = createEmbedder(config.embedding || {}, { env: process.env });
+    const auditMemory = new MemoryStore({ dbPath: config.dbPath, embedder, config });
+    await auditMemory.init();
+    const controllers = [];
+    try {
+      if (mode === 'relay' || mode === 'both') {
+        if (!relayUrl) throw new Error('中转模式缺少 relay URL：--relay 或 --invite');
+        if (!room || !psk) throw new Error('中转模式缺少 room/psk：请用 --invite，或 --room 与 --psk（先运行 spa remote invite 查看/生成）');
+        const relayClient = await startRelayClient({
+          config,
+          localBaseUrl: srv.url,
+          hostKey: identity,
+          relayUrl,
+          room,
+          psk,
+          memory: auditMemory,
+        });
+        controllers.push(relayClient);
+        relayClient.on('state', (state) => out(dim(`[remote] relay 状态：${state}`)));
+        relayClient.on('connected', () => out(green('[remote] 手机已连接（E2EE 已建立）')));
+        out(bold('SPA 远程中转网关已启动'));
+        out(`  本地 API（仅回环）：${srv.url}`);
+        out(`  中转：${relayUrl}  room=${room}`);
+      }
+      if (mode === 'direct' || mode === 'both') {
+        const allowedHosts = typeof flags.allowedHosts === 'string'
+          ? flags.allowedHosts.split(',').map((s) => s.trim()).filter(Boolean)
+          : (config.remote?.direct?.allowedHosts || []);
+        const direct = await startDirectRemote({
+          config,
+          localBaseUrl: srv.url,
+          hostKey: identity,
+          ...(typeof flags.directHost === 'string' ? { host: flags.directHost } : {}),
+          ...(flags.directPort !== undefined ? { port: Number(flags.directPort) } : {}),
+          ...(cert ? { cert } : {}),
+          ...(key ? { key } : {}),
+          ...(room ? { room } : {}),
+          ...(psk ? { psk } : {}),
+          ...(allowedHosts.length ? { allowedHosts } : {}),
+          ...(typeof flags.publicHost === 'string' ? { publicHost: flags.publicHost } : {}),
+          memory: auditMemory,
+        });
+        controllers.push(direct);
+        out(bold('SPA 直连远程网关已启动（HTTPS/WSS + E2EE）'));
+        out(`  本地 API（仅回环）：${srv.url}`);
+        out(`  直连地址：${direct.url}`);
+        const inv = direct.makeInvite();
+        out(`  配对邀请：${encodeInvite(inv)}`);
+        out(dim('  请确保直连地址的 TLS 证书受手机信任（使用公网域名 + 受信任证书）；不要在公网使用自签证书。'));
+      }
+      out(dim('按 Ctrl+C 停止远程网关。'));
+      let closing = false;
+      const shutdown = async () => {
+        if (closing) return;
+        closing = true;
+        for (const c of controllers) {
+          try { await c.close?.(); } catch { /* ignore */ }
+        }
+        try { await srv.close(); } catch { /* ignore */ }
+        try { await auditMemory.close(); } catch { /* ignore */ }
+        process.exit(0);
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      await new Promise(() => {});
+    } catch (err) {
+      for (const c of controllers) { try { await c.close?.(); } catch { /* ignore */ } }
+      try { await srv.close(); } catch { /* ignore */ }
+      try { await auditMemory.close(); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+  throw new Error(`未知 remote 子命令：${sub}（可用：invite/serve/relay）`);
+}
+
+// ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
 async function main() {
@@ -1370,6 +1552,9 @@ async function main() {
     case 'task':
     case 'tasks':
       await cmdTasks(positional, flags);
+      break;
+    case 'remote':
+      await cmdRemote(positional, flags);
       break;
     case 'ingest':
       await cmdIngest(positional, flags);
