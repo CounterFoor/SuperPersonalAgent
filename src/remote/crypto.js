@@ -601,7 +601,8 @@ function recvHandshakeMessage(transport, timeoutMs, label = 'handshake') {
     // ignores timeoutMs (or stalls without closing) must not hang the handshake.
     if (waitMs > 0) {
       timer = setTimeout(() => finish(false, new HandshakeError('TIMEOUT', `${label} timed out`)), waitMs);
-      timer.unref?.();
+      // Keep the deadline timer referenced: the handshake promise must stay
+      // pending until it settles, even when the transport never does.
     }
     let p;
     try {
