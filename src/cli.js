@@ -288,7 +288,7 @@ function printHelp() {
   out('  spa skills list | show <name> | create <name> --description <描述> [--body <正文>]');
   out('  spa skills update <name> | remove <name> | import <路径...> | record <name> --ok|--fail');
   out('  spa ingest <路径...>         把文本文件/目录索引进长期记忆（document 分块）');
-  out('  spa sessions list | show <id> | rename <id> "<标题>" | delete <id> | export <id> [--out <文件>]');
+  out('  spa sessions list | show <id> | rename <id> "<标题>" | access <id> <default|full> | delete <id> | export <id> [--out <文件>]');
   out('');
   out(bold('模型配置'));
   out('  配置文件：' + dim('~/.spa/config.json') + '（可用 SPA_HOME 指定其它数据目录）');
@@ -605,6 +605,7 @@ function chatHelp() {
   out('  /new                  开始一个新会话');
   out('  /sessions             列出最近会话');
   out('  /use <会话id>         切换到已有会话');
+  out('  /access [default|full] 查看或切换本次对话权限（默认权限 / 完全权限）');
   out('  /model [提供方名]     查看或切换模型提供方（对应 config.providers）');
   out('  /memory <查询>        搜索长期记忆');
   out('  /remember <内容>      手动保存一条长期记忆');
@@ -613,7 +614,20 @@ function chatHelp() {
   out('  /tools                列出可用工具');
   out('  /exit 或 /quit        退出（Ctrl+C 中止当前运行/退出）');
   out('');
-  out(dim('提示：工具执行前会显示审批信息；普通对话/只读工具无需确认。'));
+  out(dim('提示：默认权限下工具执行前会显示审批信息；完全权限下本会话内的工具调用自动执行（拒绝规则与工作区边界仍然生效）。'));
+}
+
+/** Human-readable label for a conversation access mode. */
+function accessLabel(access) {
+  return access === 'full' ? '完全权限（Full Access）' : '默认权限（Default Access）';
+}
+
+/** Validate a CLI access argument; returns 'default' | 'full' or throws. */
+function parseAccessArg(value) {
+  const v = String(value ?? '').trim().toLowerCase();
+  if (v === 'default' || v === 'default-access' || v === '默认') return 'default';
+  if (v === 'full' || v === 'full-access' || v === '完全') return 'full';
+  throw new Error('权限必须是 default（默认权限）或 full（完全权限）');
 }
 
 async function cmdChat(positional, flags) {
@@ -662,7 +676,7 @@ async function cmdChat(positional, flags) {
 
   out('');
   out(bold(`SPA · 超级个人智能体 v${VERSION}`));
-  out(dim(`模型：${providerName} / ${provider.model} · 会话：${session.id}`));
+  out(dim(`模型：${providerName} / ${provider.model} · 会话：${session.id} · 权限：${accessLabel(session.access)}`));
   out(dim('输入 /help 查看会话内命令，/exit 退出。'));
   if (runtime.mcpManager && Object.keys(runtime.mcpManager.errors || {}).length > 0) {
     for (const [srv, msg] of Object.entries(runtime.mcpManager.errors)) {
@@ -699,7 +713,7 @@ async function cmdChat(positional, flags) {
     if (input === '/sessions') {
       const list = memory.listSessions({ limit: 15 });
       out(dim('最近会话：'));
-      for (const s of list) out(`  ${s.id === session.id ? cyan('●') : ' '} ${s.id}  ${truncate(s.title, 36)}  ${dim(`${s.messageCount ?? '?'} 条`)}`);
+      for (const s of list) out(`  ${s.id === session.id ? cyan('●') : ' '} ${s.id}  ${truncate(s.title, 36)}  ${dim(`${s.messageCount ?? '?'} 条${s.access === 'full' ? ' · 完全权限' : ''}`)}`);
       continue;
     }
     if (input.startsWith('/use')) {
@@ -711,6 +725,24 @@ async function cmdChat(positional, flags) {
         session = found;
         firstTurn = false;
         out(green(`已切换到会话 ${session.id}（${truncate(session.title, 40)}）`));
+      }
+      continue;
+    }
+    if (input === '/access' || input.startsWith('/access ')) {
+      const target = input.slice(7).trim();
+      if (!target) {
+        out(`当前对话权限：${accessLabel(session.access)}`);
+        out(dim('  default = 默认权限：只读工具自动放行，其他工具调用前需要你批准'));
+        out(dim('  full    = 完全权限：本会话内的工具调用自动执行（拒绝规则与工作区边界仍然生效）'));
+      } else {
+        try {
+          const mode = parseAccessArg(target);
+          session = memory.updateSession(session.id, { access: mode }) || session;
+          out(green(`已切换对话权限：${accessLabel(session.access)}`));
+          if (mode === 'full') out(yellow('提示：本会话内的工具调用将不再逐个请求批准。输入 /access default 可随时恢复。'));
+        } catch (e) {
+          out(red(`切换失败：${e.message}`));
+        }
       }
       continue;
     }
@@ -1055,7 +1087,7 @@ async function cmdSessions(positional, flags) {
       const sessions = memory.listSessions({ limit: 50 });
       if (!sessions.length) out(dim('（还没有会话。运行 spa chat 开始第一次对话。）'));
       for (const s of sessions) {
-        out(`${cyan(s.id)}  ${s.updatedAt || ''}  ${dim(`${s.messageCount ?? 0} 条`)}  ${truncate(s.title, 50)}`);
+        out(`${cyan(s.id)}  ${s.updatedAt || ''}  ${dim(`${s.messageCount ?? 0} 条`)}  ${truncate(s.title, 50)}${s.access === 'full' ? dim('  [完全权限]') : ''}`);
         if (s.preview) out(dim(`    ${truncate(s.preview, 90)}`));
       }
     } else if (sub === 'show') {
@@ -1065,6 +1097,7 @@ async function cmdSessions(positional, flags) {
       if (!session) throw new Error(`会话不存在：${id}`);
       out(bold(`会话 ${session.id} · ${session.title}`));
       if (session.model) out(dim(`模型：${session.model} · 更新于 ${session.updatedAt}`));
+      out(dim(`对话权限：${accessLabel(session.access)}`));
       const summary = memory.getSessionSummary(id);
       if (summary?.summary) out(dim(`摘要：${summary.summary}`));
       out('');
@@ -1085,6 +1118,14 @@ async function cmdSessions(positional, flags) {
       const session = memory.updateSession(id, { title });
       if (!session) throw new Error(`会话不存在：${id}`);
       out(green(`已重命名：${session.title}`));
+    } else if (sub === 'access') {
+      const id = rest[0];
+      const value = rest[1];
+      if (!id || !value) throw new Error('用法：spa sessions access <id> <default|full>');
+      const mode = parseAccessArg(value);
+      const session = memory.updateSession(id, { access: mode });
+      if (!session) throw new Error(`会话不存在：${id}`);
+      out(green(`已切换对话权限：${accessLabel(session.access)}`));
     } else if (sub === 'delete' || sub === 'remove' || sub === 'rm') {
       const id = rest[0];
       if (!id) throw new Error('用法：spa sessions delete <id>');
@@ -1112,7 +1153,7 @@ async function cmdSessions(positional, flags) {
         out(JSON.stringify(data, null, 2));
       }
     } else {
-      throw new Error(`未知 sessions 子命令：${sub}（可用：list/show/rename/delete/export）`);
+      throw new Error(`未知 sessions 子命令：${sub}（可用：list/show/rename/access/delete/export）`);
     }
   } finally {
     await runtime.close();

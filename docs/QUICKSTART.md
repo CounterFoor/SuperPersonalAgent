@@ -152,7 +152,7 @@ npm start -- chat
 # 或：node src/cli.js chat
 ```
 
-会话内输入 `/help` 查看全部命令（`/new`、`/sessions`、`/use`、`/model`、`/memory`、`/remember`、`/forget`、`/profile`、`/tools`、`/exit`）。单次提问：
+会话内输入 `/help` 查看全部命令（`/new`、`/sessions`、`/use`、`/model`、`/access`、`/memory`、`/remember`、`/forget`、`/profile`、`/tools`、`/exit`）；`/access default` 与 `/access full` 在当前会话的默认权限（Default Access）与完全权限（Full Access）之间切换，也可用 `spa sessions access <id> <default|full>`。单次提问：
 
 ```bash
 npm run ask -- "帮我列一下工作区里的文件"
@@ -271,7 +271,7 @@ SPA_HOME=/tmp/spa-test npm run doctor
 ### 测试命令怎么跑？
 
 ```bash
-npm test                      # 全部自动化测试（无需网络或 API Key；当前 264 项：macOS 实测 262 通过、2 项平台专用用例跳过）
+npm test                      # 全部自动化测试（无需网络或 API Key；当前 271 项：macOS 实测 269 通过、2 项平台专用用例跳过）
 npm run verify                # 同上，带汇总输出
 npm run test:ui               # 真实 Electron 端到端冒烟（需图形显示；Linux 无显示环境会明确跳过，退出码 2）
 npm run demo                  # 离线 mock 模型单次演示（time_now 工具调用）

@@ -168,7 +168,9 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
   2. `risk === 'read'` → 自动放行。
   3. `tools.allow` 命中名字 → 放行（包括 `privacy`；这是显式用户授权）。
   4. `tools.approval === 'allow'` → 放行；`=== 'deny'` → 拒绝。
-  5. `approval === 'ask'`（默认）→ 调用 `ctx.onApproval || this.onApproval({ tool, args, risk })`；无处理器、抛错或返回假值即拒绝；返回对象时 `decision/allow/approved` 为 `false|'deny'|'denied'|'reject'` 也视为拒绝。Web 端 180 秒超时自动拒绝。
+  5. `ctx.access === 'full'`（会话为完全权限 Full Access）→ 自动放行（审计 `approval_decision` 的 `reason:'access:full'`），不调用审批处理器；仅在 deny 列表、`denyRules`、`preToolUse deny`、`approval === 'deny'` 与工作区边界之后的“是否询问”环节生效。`preToolUse ask` 强制审批同样会被该步骤放行，而 `approval mode: deny` 仍拒绝。
+  6. `approval === 'ask'`（默认）→ 调用 `ctx.onApproval || this.onApproval({ tool, args, risk })`；无处理器、抛错或返回假值即拒绝；返回对象时 `decision/allow/approved` 为 `false|'deny'|'denied'|'reject'` 也视为拒绝。Web 端 180 秒超时自动拒绝。
+  - 会话权限只有两种：`access: 'default'`（默认权限 Default Access，按上述策略逐次审批/授权）与 `access: 'full'`（完全权限 Full Access，在**当前会话内**自动放行所有未被硬策略拒绝的非只读工具调用）。完全权限不等于关闭安全边界：`deny` 列表、`denyRules`、`preToolUse` deny 与 `approval mode: deny`、工作区/路径边界、参数校验、超时与截断全部保留；每个会话独立保存，`Agent` 每次运行读取会话的 `access` 并传给 `registry.execute` 的 `ctx.access`，委派 Worker 继承父会话的 `access`。
   - 风险级：`read < write < exec < privacy < network`。`privacy` 专用于可能读取密码、令牌、验证码的 `clipboard_read`。
   - `tools.allowOutsideWorkspace` 只放宽路径限制，不是审批开关。
 - 校验与执行：未知工具、非对象参数、缺少必填键或基础类型不符 → `{ ok:false, error }`（不运行 handler）。超时 `tools.timeoutMs`（默认 30000）与调用方 `signal` 组合；异常转 `{ ok:false, error }`；handler 返回字符串则原样，否则 JSON 序列化（`undefined → ''`）；超过 `tools.maxOutputChars` 截断并附 `\n…[truncated N chars]`；`meta = { durationMs, risk, truncated? }`。
@@ -248,9 +250,10 @@ await client.close();
 
 - `GET /healthz` → `{ ok:true, app:'spa', version }`
 - `GET /api/state` → `{ app, version, workspace, provider:{name,model,type,baseUrl,error?}, providers:[{name,model,type,active,ready}], tools:[{name,risk,source}], memory:{total,byKind,profileEntries}, profile:[...], mcp:{servers,errors}, ui:{hotkey,desktop:false} }`
-- `GET /api/sessions`（最多 100 条）→ `{sessions}`；`POST /api/sessions {title?}` → `{session}`；`GET /api/sessions/:id` → `{session, messages, summary}`；`PATCH /api/sessions/:id {title}`；`DELETE /api/sessions/:id` → `{ok:true}`。
-- `POST /api/chat {sessionId?, message, provider?}` → `text/event-stream`，每条 `data: <json>\n\n`：
-  - `run_start {runId, sessionId, provider}`；`session {session}`（新建会话时）；`memory_context {memories:[{id,kind,content,score}]}`
+- 会话对象字段：`{id, title, model, createdAt, updatedAt, access}`，其中 `access` 为 `'default'`（默认权限 Default Access）或 `'full'`（完全权限 Full Access），默认 `'default'`；旧数据库启动时自动补列并按 `'default'` 处理。
+- `GET /api/sessions`（最多 100 条）→ `{sessions}`（每项含 `access`）；`POST /api/sessions {title?, access?}` → `{session}`（`access` 非法返回 400）；`GET /api/sessions/:id` → `{session, messages, summary}`；`PATCH /api/sessions/:id {title?, access?}` → `{session}`（两者至少提供一个；只改标题时保留 `access`；切换权限写 `session_access_changed` 审计）；`DELETE /api/sessions/:id` → `{ok:true}`。
+- `POST /api/chat {sessionId?, message, provider?, access?}` → `text/event-stream`，每条 `data: <json>\n\n`（`access` 可选：新建会话时作为初始权限；已有会话时若与当前值不同则先更新会话权限并写 `session_access_changed` 审计，再开始本次运行）：
+  - `run_start {runId, sessionId, provider}`；`session {session}`（新建会话时，或本次 `access` 变更了已有会话权限时；`session.access` 为最新值）；`memory_context {memories:[{id,kind,content,score}]}`
   - `step_start {step}`；`text_delta {delta}`；`reasoning_delta {delta}`；`step_end {step}`
   - `tool_call {id, name, arguments}`（arguments 为原始 JSON 字符串）
   - `approval_request {approvalId, tool, args, risk}` — 客户端 `POST /api/approvals/:id {decision:'approve'|'deny', runId?}`；默认约 180 秒无响应自动拒绝；仅当请求体显式携带 `runId` 时校验归属。
@@ -280,12 +283,12 @@ await client.close();
 - `GET /api/memories?q=&limit=&kind=&status=&asOf=&cursor=&scope=` 支持游标分页与时间切片（返回 `memories` 与 `nextCursor`/`linkedIds` 等，详见实现）。
 - `GET /api/profile?block=` 返回 `{profile, blocks}`；`PUT /api/profile` 接受 `block`；`profilePatch` 对应远程 RPC。
 - `/m` 与 `/m/*` 提供 `src/mobile/` 静态 PWA（`/m` 重定向 `/m/`）。
-- `POST /api/chat` 可带 `runId`（并发 run，超过上限返回 `TOO_MANY_RUNS`）与 `delegated_run`（Router/Worker 委派）。
+- `POST /api/chat` 可带 `runId`（并发 run，超过上限返回 `TOO_MANY_RUNS`）、`delegated_run`（Router/Worker 委派）与 `access`（`default|full`，见上）；`POST /api/tasks {input|message, access?}` 同样接受 `access`（新建任务会话时写入）。
 
 ## 7.5 远程访问与移动端（P1）
 
 - **加密**：`src/remote/crypto.js` 使用 `@noble/curves` P-256 做身份签名（ECDSA）与临时 ECDH，`@noble/hashes` HKDF-SHA256 派生会话密钥，`@noble/ciphers` AES-256-GCM 加密帧；邀请包含 room、PSK、relay/direct URL 与主机公钥，配对使用 PSK 证明（`spa-pair-v1`）并做常量时间比较；帧序号与方向作为 AAD 防重放/反射。
-- **传输**：`src/remote/ws.js` 为不依赖第三方库的 WebSocket 实现；`src/remote/session.js` 做握手、心跳、帧与审计；`src/remote/gateway.js` 把本机 HTTP API 映射为 RPC 方法：`ping`、`state.get`、`sessions.list/get/create/delete`、`chat.send`、`runs.cancel`、`approvals.respond`、`memories.list/add/delete/approve/reject`、`profile.get/set/delete`、`tasks.list/get/create/resume`、`tools.list`、`skills.list`、`audit.list`、`stats.get`、`jobs.list/output/kill`；错误信息脱敏并截断（`sanitizeErrorMessage`），参数有大小上限。
+- **传输**：`src/remote/ws.js` 为不依赖第三方库的 WebSocket 实现；`src/remote/session.js` 做握手、心跳、帧与审计；`src/remote/gateway.js` 把本机 HTTP API 映射为 RPC 方法：`ping`、`state.get`、`sessions.list/get/create/update/delete`、`chat.send`（可带 `access`）、`runs.cancel`、`approvals.respond`、`memories.list/add/delete/approve/reject`、`profile.get/set/delete`、`tasks.list/get/create/resume`、`tools.list`、`skills.list`、`audit.list`、`stats.get`、`jobs.list/output/kill`；其中 `sessions.update {id, title?, access?}` 映射为 `PATCH /api/sessions/:id`；错误信息脱敏并截断（`sanitizeErrorMessage`），参数有大小上限。
 - **直连与中转**：`src/remote/direct.js` 启动 HTTPS/WSS 直连网关（默认端口 8443，需证书；`checkDirectOrigin` 校验 Host/Origin 白名单）并提供本地回环 API；`src/relay/server.js` 是只转发密文的 WebSocket 中转（房间名与大小限制；非回环监听须 TLS）；`src/remote/relay-client.js` 让主机主动连接 Relay。
 - **CLI**：`spa remote invite|serve|relay`（见 `node src/cli.js remote --help`）。邀请含 PSK，只应通过可信渠道发给自己的手机。
 - **移动端**：`src/mobile/` 是 `/m/` 提供的 PWA（`app.js`、`protocol.js`、`sw.js`、manifest）；`mobile/` 是 uni-app 跨端 App（Vue 3 + Vite，页面见 `mobile/pages.json`，H5 构建 `npm --prefix mobile run build:h5`，产物在 `mobile/dist/build/h5`）。原生 HarmonyOS Next / iOS / Android 未在本机真机构建验证；H5 只验证构建成功，未做真实浏览器交互验证。
@@ -296,6 +299,7 @@ await client.close();
 纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
 - 布局：窄侧栏（新建会话、会话搜索与列表、记忆、工具/设置）、主聊天区、输入框；桌面模式有可拖拽顶栏（`-webkit-app-region: drag`，按钮 `no-drag`）、隐藏与图钉按钮；浏览器模式自适应。
 - 聊天：逐步读取 `fetch` 流并解析 SSE；渲染安全 Markdown（先转义 HTML，支持代码块、行内代码、粗斜体、标题、列表、http/https 链接）、可折叠 reasoning、工具调用卡片、审批卡片（批准/拒绝）、记忆引用 chips、usage、停止按钮；处理错误与重试。
+- 对话权限：输入框右侧提供「默认权限 / 完全权限」切换（`#access-toggle`，`aria-checked` 表示当前值）；无活动会话时仅作为新会话的初始权限，有活动会话时立即 `PATCH /api/sessions/:id {access}` 并乐观更新界面，失败时回滚并提示；每次 `POST /api/chat` 都携带当前 `access` 字段；顶栏副标题在完全权限时追加「完全权限」提示。
 - 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；待确认记忆区（`GET /api/memories?status=pending`）支持「批准」（可附带 `replaceIds` 替换冲突旧记忆）与「拒绝」并显示冲突提示；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示、**自定义系统提示词**：编辑、保存、恢复默认、预览有效提示词）；「邮件」面板（账户增删与连接测试、各账户/全部账户的邮件列表、按关键词搜索、邮件正文阅读）。除系统提示词与邮件账户外，不提供其他配置编辑。
 - 所有写请求（含 DELETE）都发送 `Content-Type: application/json`，满足服务端来源校验。模型输出不可信：不使用未转义的 `innerHTML`。
 
@@ -321,7 +325,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词共 21 个测试文件、264 个用例（macOS 实测 262 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词 + 对话权限共 22 个测试文件、271 个用例（macOS 实测 269 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js`、`access.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

@@ -5,8 +5,8 @@
  * Public RPC surface (request {id, method, params} -> response {id, result} or
  * {id, error:{code, message}}; server-pushed events are {event, data}):
  *
- *   ping, state.get, sessions.list/get/create/delete,
- *   chat.send {sessionId?, message, provider?}  (SSE streamed, concurrent runs <= 4),
+ *   ping, state.get, sessions.list/get/create/update/delete,
+ *   chat.send {sessionId?, message, provider?, access?}  (SSE streamed, concurrent runs <= 4),
  *   runs.cancel {runId}, approvals.respond {approvalId, decision, runId?},
  *   memories.list/add/delete/approve/reject, profile.get/set/delete,
  *   tasks.list/get/create/resume, tools.list, skills.list (404 -> state.get),
@@ -222,12 +222,14 @@ async function startChatRun(ctx, params) {
   if (message.length > 200000) throw new RpcError(RPC_ERRORS.INVALID_PARAMS, 'message 过长');
   const sessionId = optionalString(params, 'sessionId');
   const provider = optionalString(params, 'provider');
+  const access = optionalString(params, 'access');
   if (ctx.runs.size >= ctx.cfg.maxConcurrentRuns) {
     throw new RpcError(RPC_ERRORS.TOO_MANY_RUNS, `chat.send 并发 run 已达上限 (${ctx.cfg.maxConcurrentRuns})`);
   }
   const body = { message };
   if (sessionId) body.sessionId = sessionId;
   if (provider) body.provider = provider;
+  if (access) body.access = access;
 
   const controller = new AbortController();
   const runKey = typeof ctx.nextRunId === 'function' ? ctx.nextRunId() : `run-${++ctx.runCounter}`;
@@ -481,7 +483,20 @@ function makeMethods() {
     },
     async 'sessions.create'(ctx, params) {
       const title = optionalString(params, 'title');
-      return apiRequest(ctx, 'POST', '/api/sessions', { body: title !== undefined ? { title } : {} });
+      const access = optionalString(params, 'access');
+      const body = {};
+      if (title !== undefined) body.title = title;
+      if (access !== undefined) body.access = access;
+      return apiRequest(ctx, 'POST', '/api/sessions', { body });
+    },
+    async 'sessions.update'(ctx, params) {
+      const id = requireString(params, 'id');
+      const title = optionalString(params, 'title');
+      const access = optionalString(params, 'access');
+      const body = {};
+      if (title !== undefined) body.title = title;
+      if (access !== undefined) body.access = access;
+      return apiRequest(ctx, 'PATCH', `/api/sessions/${encodeURIComponent(id)}`, { body });
     },
     async 'sessions.delete'(ctx, params) {
       const id = requireString(params, 'id');

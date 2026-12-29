@@ -1262,6 +1262,7 @@ test('gateway: dispatchRpc maps every RPC method to the right local HTTP request
     await call('sessions.list', { limit: 5 });
     await call('sessions.get', { id: 's/1' });
     await call('sessions.create', { title: 'T' });
+    await call('sessions.update', { id: 's-1', access: 'full' });
     await call('sessions.delete', { id: 's-1' });
     await call('runs.cancel', { runId: 'r1' });
     await call('approvals.respond', { approvalId: 'a1', decision: 'approve', runId: 'r1' });
@@ -1295,6 +1296,9 @@ test('gateway: dispatchRpc maps every RPC method to the right local HTTP request
     assert.equal(by('sessions.get').delta[0].path, '/api/sessions/s%2F1');
     assert.equal(by('sessions.create').delta[0].method, 'POST');
     assert.deepEqual(by('sessions.create').delta[0].body, { title: 'T' });
+    assert.equal(by('sessions.update').delta[0].method, 'PATCH');
+    assert.equal(by('sessions.update').delta[0].path, '/api/sessions/s-1');
+    assert.deepEqual(by('sessions.update').delta[0].body, { access: 'full' });
     assert.equal(by('sessions.delete').delta[0].method, 'DELETE');
     assert.equal(by('sessions.delete').delta[0].path, '/api/sessions/s-1');
     assert.equal(by('runs.cancel').delta[0].path, '/api/cancel');

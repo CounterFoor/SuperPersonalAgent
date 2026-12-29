@@ -13,6 +13,7 @@ import {
 const VALID_ROLES = new Set(['user', 'assistant', 'tool', 'system']);
 const VALID_KINDS = new Set(['fact', 'preference', 'profile', 'event', 'procedure', 'insight', 'document']);
 const VALID_STATUSES = new Set(['active', 'pending', 'rejected']);
+const VALID_SESSION_ACCESS = new Set(['default', 'full']);
 const DEFAULT_HALF_LIFE_DAYS = 30;
 const DEFAULT_DEDUPE_THRESHOLD = 0.92;
 const DEFAULT_LINK_THRESHOLD = 0.55;
@@ -240,6 +241,7 @@ export class MemoryStore {
         id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
         model TEXT,
+        access TEXT NOT NULL DEFAULT 'default',
         createdAt TEXT NOT NULL,
         updatedAt TEXT NOT NULL
       );
@@ -359,6 +361,10 @@ export class MemoryStore {
     if (!taskColumns.has('lastProgressAt')) {
       this.db.exec('ALTER TABLE agent_tasks ADD COLUMN lastProgressAt TEXT');
     }
+    const sessionColumns = new Set(this.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name));
+    if (!sessionColumns.has('access')) {
+      this.db.exec("ALTER TABLE sessions ADD COLUMN access TEXT NOT NULL DEFAULT 'default'");
+    }
   }
 
   _initFts() {
@@ -436,6 +442,7 @@ export class MemoryStore {
       id: row.id,
       title: row.title,
       model: row.model ?? null,
+      access: VALID_SESSION_ACCESS.has(row.access) ? row.access : 'default',
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };
@@ -516,13 +523,14 @@ export class MemoryStore {
 
   // --- Sessions / messages -------------------------------------------------
 
-  createSession({ title, model = null } = {}) {
+  createSession({ title, model = null, access = 'default' } = {}) {
     this._ensureOpen();
     const id = randomUUID();
     const ts = nowIso();
     const finalTitle = typeof title === 'string' && title.trim() ? title.trim() : '新会话';
-    this.db.prepare('INSERT INTO sessions (id, title, model, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?)')
-      .run(id, finalTitle, model ?? null, ts, ts);
+    const finalAccess = VALID_SESSION_ACCESS.has(access) ? access : 'default';
+    this.db.prepare('INSERT INTO sessions (id, title, model, access, createdAt, updatedAt) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, finalTitle, model ?? null, finalAccess, ts, ts);
     return this.getSession(id);
   }
 
@@ -551,15 +559,17 @@ export class MemoryStore {
     });
   }
 
-  updateSession(id, { title, model } = {}) {
+  updateSession(id, { title, model, access } = {}) {
     this._ensureOpen();
     const existing = this.getSession(id);
     if (!existing) return null;
     const nextTitle = title === undefined ? existing.title : (typeof title === 'string' && title.trim() ? title.trim() : existing.title);
     const nextModel = model === undefined ? existing.model : (model ?? null);
+    const nextAccess = access === undefined ? existing.access
+      : (VALID_SESSION_ACCESS.has(access) ? access : existing.access);
     const ts = nowIso();
-    this.db.prepare('UPDATE sessions SET title = ?, model = ?, updatedAt = ? WHERE id = ?')
-      .run(nextTitle, nextModel, ts, id);
+    this.db.prepare('UPDATE sessions SET title = ?, model = ?, access = ?, updatedAt = ? WHERE id = ?')
+      .run(nextTitle, nextModel, nextAccess, ts, id);
     return this.getSession(id);
   }
 

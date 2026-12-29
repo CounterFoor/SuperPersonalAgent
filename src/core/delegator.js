@@ -140,14 +140,20 @@ export async function delegateTask({
   signal,
   onEvent = () => {},
 } = {}) {
-  void parentSessionId;
   if (!parentAgent) throw new Error('delegateTask requires parentAgent');
   const memory = parentAgent.memory;
   if (!memory || typeof memory.createSession !== 'function') {
     throw new Error('delegateTask requires parentAgent.memory');
   }
   const text = typeof input === 'string' ? input : String(input ?? '');
-  const workerSession = memory.createSession({ title: 'Worker: ' + text.slice(0, 60) });
+  // Delegated workers inherit the parent conversation's permission mode so a
+  // Full Access conversation does not fall back to per-tool approvals.
+  let parentAccess = 'default';
+  if (parentSessionId && typeof memory.getSession === 'function') {
+    const parentSession = memory.getSession(parentSessionId);
+    if (parentSession?.access === 'full') parentAccess = 'full';
+  }
+  const workerSession = memory.createSession({ title: 'Worker: ' + text.slice(0, 60), access: parentAccess });
   const workerSessionId = workerSession.id;
 
   const registry = parentAgent.registry;

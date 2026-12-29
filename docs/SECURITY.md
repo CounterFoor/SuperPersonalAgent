@@ -32,12 +32,13 @@ SPA 是**在本机以当前用户权限运行的个人智能体**。它能读文
 1. `tools.deny` 匹配的工具名永远拒绝，优先于一切。
 2. `tools.allow` 命中的工具名直接放行（即使 `approval` 为 `ask` 或 `deny`）；`tools.approval === "allow"` 放行所有未被 deny 的非只读工具（`read` 本来自动放行）。这意味着把 `clipboard_read` 加入 `allow` 或整体设为 `"allow"` 会跳过剪贴板审批——这是用户的显式选择，请只对了解后果的工具这样做。
 3. `tools.approval === "deny"` 时，未被 `allow` 列表列出的非只读工具一律拒绝；`approval === "ask"`（默认）时，未被放行的非只读工具调用 `onApproval({tool, args, risk})` 等待决定。没有审批回调时**默认拒绝**，不会静默执行。`read` 工具除被 `deny` 外自动放行。`fs_*` 在工作区外、含可疑路径时由工具层单独拒绝（见 §4）。
+   - **对话权限（会话级显式授权）**：每个会话保存 `access: 'default' | 'full'`，默认 `'default'`（默认权限 Default Access）。设为 `'full'`（完全权限 Full Access）后，该会话内处于 `ask` 环节的工具调用（含被 `preToolUse ask` 强制的调用）自动放行，审计记录 `approval_decision` 且 `reason:'access:full'`——这等价于用户对本会话的显式持续授权，请只在可信会话中开启。它**不**越过 `tools.deny`、`denyRules`、`preToolUse deny`、`tools.approval === "deny"`、参数校验、工作区/路径边界、超时与截断；`approval: "deny"` 仍是硬拒绝。切换入口（Web/桌面输入框右侧开关、CLI `/access` 与 `spa sessions access`、`PATCH /api/sessions/:id {access}`、`POST /api/chat {access}`、远程 RPC `sessions.update` / `chat.send`）都写 `session_access_changed` 审计（`from`/`to`）；`session_created` 审计记录初始 `access`。委派 Worker 继承父会话的 `access`。远程已配对设备可通过 E2EE 网关切换权限，等效于本机用户操作；本机任何可访问 loopback API 的进程同样可以修改会话权限（与现有无 token 的本地 API 风险模型一致）。
 4. 审批请求发出前会检查 `signal.aborted`；超时默认 30s（工具级）或 180s（Web SSE 审批），超时/取消视为拒绝。
 5. 服务端 `POST /api/approvals/:id` 只接受当前挂起审批的 `approve` / `deny`（以及 `approved`/`denied`/布尔值等同义写法），未知/已决 id 返回 404，避免重复决定。审批没有绑定到某个用户/连接，也没有额外认证——防护依赖回环绑定 + 同源检查；能访问该 API 的本机进程本来就在同一信任域内。
 
 **CLI 审批展示**：`formatApprovalArgs` 会完整格式化调用参数（pretty JSON，失败则 compact JSON），让用户在批准前审查真实参数。参数超过 **8000 字符**时先尝试压缩格式；仍超长则只显示前 8000 字符，并明确打印总长度、隐藏字符数与警告——此时输入 `y/yes` 表示你同时批准**未显示部分**；不确定请拒绝。Web/桌面审批卡片可展开查看参数，超长内容同样会截断提示。
 
-**确认疲劳**：`approval: "allow"` 或把工具加入 `tools.allow` 会减少确认步骤但扩大风险，并且同样适用于 `privacy` 工具。建议保留默认 `ask`，只对完全可信、幂等、无外泄风险的工具放行；不要轻易把 `clipboard_read` 或 `shell_exec` 加入常驻白名单。
+**确认疲劳**：`approval: "allow"`、把工具加入 `tools.allow`，或把会话切到完全权限（Full Access）都会减少确认步骤但扩大风险，并且同样适用于 `privacy` 工具与 `shell_exec` 等高风险工具。建议保留默认 `ask` 与默认权限（Default Access），只对完全可信、幂等、无外泄风险的工具放行；不要在不可信会话中开启完全权限，也不要轻易把 `clipboard_read` 或 `shell_exec` 加入常驻白名单。
 
 ## 3. 提示词注入与记忆信任
 
@@ -145,7 +146,6 @@ SPA 是**在本机以当前用户权限运行的个人智能体**。它能读文
 - E2EE：P-256 ECDH 建立共享密钥，HKDF-SHA256 派生会话密钥，AES-256-GCM 加密每条消息；身份密钥 P-256 签名；邀请含 PSK，主机端用常量时间比较校验配对证明。中转服务器（`src/relay/server.js`）只按 room 转发密文帧，不解析明文命令。PSK 与邀请等同于访问凭据，必须通过可信渠道发送给本人设备，不得发到公开群或提交进仓库。
 - 直连模式使用 TLS 证书（`--cert/--key`），并校验 Host/Origin 白名单；无证书时仅适合回环测试。中转非回环监听同样要求 TLS。
 - 本地 API 仍无认证 token，任何本机进程都可访问；远程网关只应绑定/暴露在你信任的网络，公网中转需谨慎评估。
-- 远程 RPC 已做参数大小上限、错误脱敏（`redactSecrets` / `sanitizeErrorMessage`）与并发上限；工具调用沿用本机审批与风险分级。远程端不具备绕过审批的通道。
+- 远程 RPC 已做参数大小上限、错误脱敏（`redactSecrets` / `sanitizeErrorMessage`）与并发上限；工具调用沿用本机审批与风险分级。已配对设备可通过 `sessions.update` / `chat.send` 设置会话 `access`（默认权限 / 完全权限）——这是用户经 E2EE 认证设备作出的显式会话级授权（写 `session_access_changed` 审计），与本地 API 等效；除该显式模式外，远程端不能绕过 `deny`、`denyRules`、`preToolUse deny`、`approval mode: deny` 与工作区边界。
 - 未验证：真实公网 Relay 部署、真实 CA 证书、真实 iOS/HarmonyOS/Android 原生客户端网络互通与系统 WebView 行为。上线前请自行做渗透测试与密钥轮换。
 - 后台作业（`shell_exec` `run_in_background`）仍受审批与工作区约束，但保留期内输出保存在内存中；不持久化到磁盘文件。敏感输出请谨慎使用 `job_output`。
-

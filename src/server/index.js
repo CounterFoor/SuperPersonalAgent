@@ -282,6 +282,16 @@ function deriveTitle(message) {
   return clean.length > 28 ? `${clean.slice(0, 28)}…` : clean;
 }
 
+/** Validate an optional conversation access field ('default' | 'full'). */
+function parseAccessField(body, field = 'access') {
+  if (!body || body[field] === undefined) return undefined;
+  const value = body[field];
+  if (value !== 'default' && value !== 'full') {
+    throw new HttpError(400, `${field} 必须是 'default' 或 'full'`);
+  }
+  return value;
+}
+
 function isLoopbackHost(hostname) {
   const h = String(hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
   return h === 'localhost' || h === '127.0.0.1' || h === '::1';
@@ -1054,11 +1064,18 @@ export async function startServer(opts = {}) {
       let model = '';
       try { model = getProviderConfig(config, config.provider, process.env).model; } catch { model = ''; }
       const title = typeof body.title === 'string' && body.title.trim() ? body.title.trim().slice(0, 120) : '新会话';
-      const session = memory.createSession({ title, model });
+      const access = parseAccessField(body);
+      const session = memory.createSession({ title, model, ...(access !== undefined ? { access } : {}) });
       writeAudit(memory, {
         type: 'session_created',
         sessionId: session.id,
-        data: { sessionId: session.id, title: session.title ?? title, model: session.model ?? model ?? null, source: 'api' },
+        data: {
+          sessionId: session.id,
+          title: session.title ?? title,
+          model: session.model ?? model ?? null,
+          access: session.access,
+          source: 'api',
+        },
       });
       return sendJson(res, 200, { session });
     }
@@ -1074,9 +1091,27 @@ export async function startServer(opts = {}) {
       }
       if (method === 'PATCH') {
         const body = await readJsonBody(req);
-        if (typeof body.title !== 'string' || !body.title.trim()) throw new HttpError(400, 'title 不能为空');
-        const session = memory.updateSession(id, { title: body.title.trim().slice(0, 120) });
+        const patch = {};
+        if (body.title !== undefined) {
+          if (typeof body.title !== 'string' || !body.title.trim()) throw new HttpError(400, 'title 不能为空');
+          patch.title = body.title.trim().slice(0, 120);
+        }
+        const access = parseAccessField(body);
+        if (access !== undefined) patch.access = access;
+        if (patch.title === undefined && patch.access === undefined) {
+          throw new HttpError(400, 'title 或 access 不能为空');
+        }
+        const before = memory.getSession(id);
+        if (!before) throw new HttpError(404, '会话不存在');
+        const session = memory.updateSession(id, patch);
         if (!session) throw new HttpError(404, '会话不存在');
+        if (access !== undefined && access !== before.access) {
+          writeAudit(memory, {
+            type: 'session_access_changed',
+            sessionId: id,
+            data: { sessionId: id, from: before.access, to: session.access, source: 'api' },
+          });
+        }
         return sendJson(res, 200, { session });
       }
       if (method === 'DELETE') {
@@ -1102,6 +1137,7 @@ export async function startServer(opts = {}) {
       if (!message) throw new HttpError(400, '消息不能为空');
       if (message.length > 100000) throw new HttpError(400, '消息过长');
       if (closing) throw new HttpError(503, '服务正在关闭');
+      const requestedAccess = parseAccessField(body);
 
       let providerName = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : config.provider;
       let provider;
@@ -1115,11 +1151,26 @@ export async function startServer(opts = {}) {
 
       let session;
       let created = false;
+      let accessChanged = false;
       if (body.sessionId) {
         session = memory.getSession(String(body.sessionId));
         if (!session) throw new HttpError(404, '会话不存在');
+        if (requestedAccess !== undefined && requestedAccess !== session.access) {
+          const previousAccess = session.access;
+          session = memory.updateSession(session.id, { access: requestedAccess }) || session;
+          accessChanged = true;
+          writeAudit(memory, {
+            type: 'session_access_changed',
+            sessionId: session.id,
+            data: { sessionId: session.id, from: previousAccess, to: session.access, source: 'chat' },
+          });
+        }
       } else {
-        session = memory.createSession({ title: deriveTitle(message), model: provider.model || '' });
+        session = memory.createSession({
+          title: deriveTitle(message),
+          model: provider.model || '',
+          ...(requestedAccess !== undefined ? { access: requestedAccess } : {}),
+        });
         created = true;
       }
 
@@ -1176,8 +1227,16 @@ export async function startServer(opts = {}) {
         writeAudit(memory, {
           type: 'session_created',
           sessionId: session.id,
-          data: { sessionId: session.id, title: session.title ?? '', model: session.model ?? provider.model ?? null, source: 'chat' },
+          data: {
+            sessionId: session.id,
+            title: session.title ?? '',
+            model: session.model ?? provider.model ?? null,
+            access: session.access,
+            source: 'chat',
+          },
         });
+        emit({ type: 'session', session });
+      } else if (accessChanged) {
         emit({ type: 'session', session });
       }
 
@@ -1254,6 +1313,7 @@ export async function startServer(opts = {}) {
       if (!input) throw new HttpError(400, 'input 不能为空');
       if (input.length > 100000) throw new HttpError(400, '输入过长');
       if (closing) throw new HttpError(503, '服务正在关闭');
+      const requestedAccess = parseAccessField(body);
       let providerName = typeof body.provider === 'string' && body.provider.trim() ? body.provider.trim() : config.provider;
       let provider;
       try {
@@ -1267,12 +1327,31 @@ export async function startServer(opts = {}) {
       if (body.sessionId) {
         session = memory.getSession(String(body.sessionId));
         if (!session) throw new HttpError(404, '会话不存在');
+        if (requestedAccess !== undefined && requestedAccess !== session.access) {
+          const previousAccess = session.access;
+          session = memory.updateSession(session.id, { access: requestedAccess }) || session;
+          writeAudit(memory, {
+            type: 'session_access_changed',
+            sessionId: session.id,
+            data: { sessionId: session.id, from: previousAccess, to: session.access, source: 'task' },
+          });
+        }
       } else {
-        session = memory.createSession({ title: deriveTitle(input), model: provider.model || '' });
+        session = memory.createSession({
+          title: deriveTitle(input),
+          model: provider.model || '',
+          ...(requestedAccess !== undefined ? { access: requestedAccess } : {}),
+        });
         writeAudit(memory, {
           type: 'session_created',
           sessionId: session.id,
-          data: { sessionId: session.id, title: session.title ?? '', model: session.model ?? provider.model ?? null, source: 'task' },
+          data: {
+            sessionId: session.id,
+            title: session.title ?? '',
+            model: session.model ?? provider.model ?? null,
+            access: session.access,
+            source: 'task',
+          },
         });
       }
       const { run } = startBackgroundRun({ input, sessionId: session.id, providerName, provider });

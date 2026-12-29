@@ -267,6 +267,7 @@ erDiagram
     TEXT model
     TEXT createdAt
     TEXT updatedAt
+    TEXT access "default / full（默认权限 / 完全权限）"
   }
   messages {
     TEXT id PK
@@ -439,9 +440,9 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 4. `config.tools.approval`（`allow|deny|ask`，非法值按 `ask`）：
    - `allow` → 放行；
    - `deny` → 拒绝非 read 且不在 allow 的工具；
-   - `ask` → 调用 `ctx.onApproval || this.onApproval`，传入 `{tool, args, risk}`。无 handler 或返回 `false/null/undefined`、抛错、或返回对象含 `decision/allow/approved === false|'deny'|'denied'|'reject'` 均视为拒绝；其余视为批准。
+   - `ask` → 若 `ctx.access === 'full'`（当前会话为完全权限 Full Access）则直接放行并写 `approval_decision` 审计（`reason:'access:full'`），不调用审批处理器；否则调用 `ctx.onApproval || this.onApproval`，传入 `{tool, args, risk}`。无 handler 或返回 `false/null/undefined`、抛错、或返回对象含 `decision/allow/approved === false|'deny'|'denied'|'reject'` 均视为拒绝；其余视为批准。
 
-`privacy`（当前仅 `clipboard_read`）与 `write`/`exec`/`network` 一样**默认进入 ask**；上表的 allow-list 与 `approval:'allow'` 是显式的用户授权，可让非 `read` 工具（包括 `privacy`）跳过人工审批，`deny` 始终优先。Web 端对 `privacy` 展示独立的「隐私」风险徽标；CLI 审批提示同时显示风险级。
+`privacy`（当前仅 `clipboard_read`）与 `write`/`exec`/`network` 一样**默认进入 ask**；上表的 allow-list 与 `approval:'allow'` 是显式的用户授权，可让非 `read` 工具（包括 `privacy`）跳过人工审批，`deny` 始终优先。**对话权限**是另一层按会话生效的显式授权：`sessions.access` 默认 `'default'`（默认权限 Default Access），`'full'`（完全权限 Full Access）时在 `ask` 环节自动放行；它不越过 deny 列表、`denyRules`、`preToolUse deny`、`approval:'deny'`、参数校验与工作区边界。`Agent` 每次运行由 `memory.getSession(sessionId).access` 取得权限并传入 `registry.execute` 的 `ctx.access`，因此修改会话权限后下一次运行立即生效；委派 Worker 在创建会话时继承父会话的 `access`。`preToolUse ask` 在完全权限下同样由 `access:full` 放行。Web 端对 `privacy` 展示独立的「隐私」风险徽标；CLI 审批提示同时显示风险级。
 
 `execute()` 组装 `execCtx = { workspace, sessionId, memory, config, fetchImpl, signal, ...ctx }`，把调用方 signal 与 `config.tools.timeoutMs`（默认 30000ms）组合成新 `AbortController`，用 `Promise.race([handler(args, execCtx), abortPromise])` 竞速；handler 结果经 `normalizeOutput()` 转字符串（对象 JSON 序列化），超过 `config.tools.maxOutputChars`（默认 12000）截断并追加 `\n…[truncated N chars]`，`meta` 含 `{durationMs, risk, truncated?}`；P1 追加：每次审批决策写入 `type:"approval_decision"` 审计（参数经脱敏）；`postToolUse` 钩子可观察结果；只读工具若 `parallelSafe` 且未命中 deny/hook 则与同批只读工具并行执行，其余串行。异常/超时/取消统一转为 `{ok:false, error, meta}`，清理定时器与监听器。
 
@@ -510,9 +511,9 @@ P1 追加端点（完整字段以 [CONTRACTS.md](CONTRACTS.md) 与 `src/server/i
 |---|---|---|
 | `GET /healthz` | — | `{ok:true, app:'spa', version:'0.1.0'}` |
 | `GET /api/state` | — | `{app, version, workspace, provider:{name,model,type,baseUrl,error?}, providers:[{name,type,model,baseUrl,active,ready}], tools:[{name,risk,source}], memory, profile, ui:{hotkey,desktop:false}, mcp:{servers,errors}}` |
-| `GET / POST /api/sessions` | POST `{title?}` | `{sessions:[...]}`（limit 100）/ `{session}` |
-| `GET / PATCH / DELETE /api/sessions/:id` | PATCH `{title}` | `{session,messages,summary}` / `{session}` / `{ok:true}`；DELETE 会先中止该 session 的活跃 run |
-| `POST /api/chat` | `{sessionId?, message, provider?}` | `text/event-stream`（见 7.2），`message` 非空且 ≤100000 字，服务关闭中返回 503 |
+| `GET / POST /api/sessions` | POST `{title?, access?}` | `{sessions:[...]}`（limit 100，每项含 `access`）/ `{session}`；`access` 仅接受 `default`/`full`，否则 400 |
+| `GET / PATCH / DELETE /api/sessions/:id` | PATCH `{title?, access?}`（至少一个） | `{session,messages,summary}` / `{session}` / `{ok:true}`；改标题保留 `access`，切换权限写 `session_access_changed` 审计；DELETE 会先中止该 session 的活跃 run |
+| `POST /api/chat` | `{sessionId?, message, provider?, access?}` | `text/event-stream`（见 7.2），`message` 非空且 ≤100000 字，服务关闭中返回 503；`access` 对新建会话作为初始权限、对已有会话先更新再运行 |
 | `POST /api/cancel` | `{runId}` | `{ok:true}`（命中并 abort）或 `{ok:false}`（未知 runId） |
 | `POST /api/approvals/:id` | `{decision:'approve'|'deny', runId?}` | `{ok:true}`；未知/过期 404；`runId` 不符 404 |
 | `GET / POST /api/memories` | GET `?q=&limit=&kind=&status=`；POST `{content,kind?,importance?}` | `{memories:[...]}`（q 走 `searchMemories`，否则 `listMemories`；`status=pending|active|rejected|superseded` 过滤）/ `{id,action,memory}`（提案模式下可能返回 `action:'proposed'`） |
@@ -533,7 +534,7 @@ P1 追加端点（完整字段以 [CONTRACTS.md](CONTRACTS.md) 与 `src/server/i
 | `type` | 字段 | 发出者 / 时机 |
 |---|---|---|
 | `run_start` | `{runId, sessionId, provider}` | server，流开始 |
-| `session` | `{session}` | server，新建会话时 |
+| `session` | `{session}` | server，新建会话时，或本次 `/api/chat` 的 `access` 变更了已有会话权限时（`session.access` 为最新权限） |
 | `memory_context` | `{memories:[{id,kind,content,score}]}` | Agent，检索并注入长期记忆后 |
 | `step_start` / `step_end` | `{step}` | Agent，每步循环起止 |
 | `text_delta` / `reasoning_delta` | `{delta}` | Agent，provider 文本/思考增量 |
@@ -676,6 +677,7 @@ stateDiagram-v2
 | `tests/mcp.test.js` | 11 | `connect/listTools/callTool`、`isError` 与 text/image/resource 提取、分页、ping/未知请求、子进程退出与超时、manager 命名/失败隔离/attach、64 字符清洗、close/closeAll 幂等、Windows `.cmd`（非 Win 跳过）、stdout 4MiB 洪水上限、stderr 密钥脱敏与截断；夹具 `tests/fixtures/fake-mcp-server.mjs`、`mcp-flood-server.mjs` |
 | `tests/agent.test.js` | 15 | `buildSystemPrompt` 定界注入、定界符逃逸转义（profile/记忆/摘要 3 项）、普通流与历史持久化、记忆上下文注入、工具循环、未知工具/非法参数回灌、写工具审批拒绝与放行、`MAX_STEPS`、流中取消保存部分文本、工具阶段取消补齐结果、provider 错误一致性、自动抽取与 `memory_saved`、compaction 与滚动摘要、空输入与 `makeCompleter` |
 | `tests/cli.test.js` | 13 | `--help/--version`、`init` 不覆盖配置、`tools`、`memory`/`profile` 子命令、`ask` 流式回答与 `--yes` 工具写入、`sessions list/show`、`doctor`、管道 stdin 非交互 `chat`、布尔参数不会吞掉问题文本（回归）、审批参数截断（长参数显式警告）、`ingest` 仅对 `ingest_path` 提权 |
+| `tests/access.test.js` | 7 | 对话权限（Default Access / Full Access）：`sessions.access` 持久化与旧库迁移、完全权限仅在 ask 环节放行且不越过 deny 列表/denyRules/preToolUse deny/approval deny/工作区边界、`Agent` 每次运行读取会话权限、委派 Worker 继承父会话权限、REST 会话 API 校验与 `session_access_changed` 审计、`/api/chat` 全权限免审批与切回默认权限后恢复审批、CLI `sessions access` 与 `sessions show/list` 权限显示 |
 | `tests/p1_tools.test.js` | 以最新实测为准 | P1 工具：`job_*` 后台作业、`shell_exec run_in_background`、`profile_patch`、`parallelSafe` 并行批、`hooks`（pre/post/stop）、`denyRules`、`approval_decision` 审计 |
 | `tests/p1_memory.test.js` | 以最新实测为准 | 分块档案、`supersededBy`/时效、`asOf`、游标分页、统计、审计过滤/清理、`profilePatch`、`extractMemories` 操作类型 |
 | `tests/p1_agent.test.js` | 以最新实测为准 | 多 run 并发、`Agent.start()/stop()`、`runId`、Router/Worker 委派、看门狗 `WATCHDOG_STOP` 与 `watchdog_stop` 审计、并行工具批 |
@@ -801,6 +803,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 21 个测试文件（共 264 个用例；macOS 实测 262 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 22 个测试文件（共 271 个用例；macOS 实测 269 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

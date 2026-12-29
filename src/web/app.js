@@ -43,6 +43,7 @@ const el = {
   btnScrollBottom: $('btn-scroll-bottom'),
   composerInput: $('composer-input'),
   composerHint: $('composer-hint'),
+  accessToggle: $('access-toggle'),
   btnStop: $('btn-stop'),
   btnSend: $('btn-send'),
 
@@ -119,6 +120,8 @@ const state = {
   pinned: false,
   streaming: false,
   stopping: false,
+  draftAccess: 'default',   // access mode for an unsent conversation (no active session yet)
+  accessSaving: false,      // access PATCH in flight
   runId: null,
   abortController: null,
   stopTimer: null,
@@ -405,15 +408,66 @@ function setStreamingUi(active, label = '生成中') {
   updateComposerHint();
 }
 
+/** Access mode ('default' | 'full') of the active session, or of the draft conversation. */
+function currentSessionAccess() {
+  const active = state.sessions.find((s) => s.id === state.activeSessionId);
+  if (!active) return state.draftAccess === 'full' ? 'full' : 'default';
+  return active.access === 'full' ? 'full' : 'default';
+}
+
+function renderAccessToggle() {
+  if (!el.accessToggle) return;
+  const mode = currentSessionAccess();
+  el.accessToggle.dataset.access = mode;
+  for (const btn of el.accessToggle.querySelectorAll('[data-access]')) {
+    btn.setAttribute('aria-checked', btn.dataset.access === mode ? 'true' : 'false');
+    btn.disabled = state.accessSaving;
+  }
+}
+
+async function setAccessMode(next) {
+  const mode = next === 'full' ? 'full' : 'default';
+  if (currentSessionAccess() === mode || state.accessSaving) return;
+  const active = state.sessions.find((s) => s.id === state.activeSessionId);
+  if (!active) {
+    state.draftAccess = mode;
+    renderAccessToggle();
+    updateHeader();
+    updateComposerHint();
+    return;
+  }
+  const prev = active.access === 'full' ? 'full' : 'default';
+  state.accessSaving = true;
+  active.access = mode;
+  renderAccessToggle();
+  updateHeader();
+  updateComposerHint();
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(active.id)}`, { method: 'PATCH', body: { access: mode } });
+    if (data?.session) upsertSession(data.session);
+    toast(mode === 'full' ? '已切换为完全权限（Full Access）' : '已切换为默认权限（Default Access）', 'ok');
+  } catch (err) {
+    active.access = prev;
+    toast('切换对话权限失败：' + err.message, 'error');
+  } finally {
+    state.accessSaving = false;
+    renderAccessToggle();
+    updateHeader();
+    updateComposerHint();
+  }
+}
+
 function updateComposerHint() {
   const provider = state.srv?.provider;
   const model = provider?.model ? ` · ${provider.model}` : '';
+  const accessNote = currentSessionAccess() === 'full' ? '完全权限 · ' : '';
   el.composerHint.textContent = state.streaming
     ? '正在生成… 可随时点击停止'
-    : `Enter 发送 · Shift+Enter 换行${model}`;
+    : `${accessNote}Enter 发送 · Shift+Enter 换行${model}`;
 }
 
 function updateHeader() {
+  renderAccessToggle();
   if (state.panel === 'memory') {
     el.headerTitle.textContent = '记忆';
     el.headerSubtitle.textContent = '跨会话的长期记忆与用户档案';
@@ -432,9 +486,10 @@ function updateHeader() {
   const active = state.sessions.find((s) => s.id === state.activeSessionId);
   el.headerTitle.textContent = active?.title || '新的对话';
   const provider = state.srv?.provider;
+  const accessSuffix = currentSessionAccess() === 'full' ? ' · 完全权限' : '';
   el.headerSubtitle.textContent = provider
-    ? `${provider.name || '模型'} · ${provider.model || '未指定模型'}`
-    : '本地优先 · 记忆常伴';
+    ? `${provider.name || '模型'} · ${provider.model || '未指定模型'}${accessSuffix}`
+    : `本地优先 · 记忆常伴${accessSuffix}`;
 }
 
 function setGreeting() {
@@ -524,6 +579,7 @@ async function createSession() {
   try {
     const data = await api('/api/sessions', { method: 'POST', body: {} });
     if (!data?.session?.id) throw new Error('服务端未返回新会话');
+    state.draftAccess = 'default';
     upsertSession(data.session);
     await loadSession(data.session.id, { skipCancel: true });
     closeDrawer();
@@ -563,8 +619,10 @@ async function deleteSession(id) {
     state.sessions = state.sessions.filter((s) => s.id !== id);
     if (state.activeSessionId === id) {
       state.activeSessionId = null;
+      state.draftAccess = 'default';
       showWelcome();
       updateHeader();
+      updateComposerHint();
     }
     renderSessions();
     toast('会话已删除', 'ok');
@@ -1072,6 +1130,7 @@ async function sendMessage(text, { retry = false } = {}) {
 
   const payload = { message };
   if (state.activeSessionId) payload.sessionId = state.activeSessionId;
+  payload.access = currentSessionAccess();
 
   try {
     await streamChat(payload, (ev) => {
@@ -1903,6 +1962,13 @@ function bindEvents() {
   });
   el.btnSend.addEventListener('click', () => sendMessage(el.composerInput.value));
   el.btnStop.addEventListener('click', stopRun);
+  if (el.accessToggle) {
+    el.accessToggle.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-access]');
+      if (!btn || btn.disabled) return;
+      setAccessMode(btn.dataset.access);
+    });
+  }
   el.btnScrollBottom.addEventListener('click', () => scrollToBottom(true));
   el.chatScroll.addEventListener('scroll', updateScrollButton, { passive: true });
 
@@ -2029,6 +2095,7 @@ async function init() {
   setupDesktop();
   setGreeting();
   bindEvents();
+  renderAccessToggle();
   updateComposerHint();
   try {
     const [srv, sessionsData] = await Promise.all([api('/api/state'), api('/api/sessions')]);
@@ -2047,6 +2114,7 @@ async function init() {
   } catch (err) {
     setOnline(false);
     showWelcome();
+    renderAccessToggle();
     el.sidebarProvider.textContent = '服务未连接';
     toast('初始化失败：' + err.message, 'error');
   }

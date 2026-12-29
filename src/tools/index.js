@@ -239,6 +239,11 @@ export class ToolRegistry {
     const forcedAsk = Boolean(opts?.forcedAsk);
     const mode = forcedAsk ? 'ask' : configuredMode;
     const approvalCtx = isPlainObject(ctx) ? ctx : {};
+    // Conversation-level access: 'full' (Full Access) auto-approves tools that
+    // would otherwise prompt for approval in this conversation only. Hard
+    // policy (deny list, deny rules, preToolUse deny hooks, approval mode
+    // 'deny') and workspace boundaries still apply.
+    const fullAccess = approvalCtx.access === 'full';
 
     const record = (decision, reason) => {
       try {
@@ -270,6 +275,7 @@ export class ToolRegistry {
       if (configuredMode === 'deny') {
         return deny(`Tool "${name}" was denied by policy (approval mode: deny)`);
       }
+      if (fullAccess) return allow('access:full');
     } else {
       // 'read' tools are auto-allowed unless explicitly denied above.
       if (risk === 'read') return allow('auto:read');
@@ -279,6 +285,7 @@ export class ToolRegistry {
       if (configuredMode === 'deny') {
         return deny(`Tool "${name}" was denied by policy (approval mode: deny)`);
       }
+      if (fullAccess) return allow('access:full');
     }
 
     const approver = typeof approvalCtx.onApproval === 'function' ? approvalCtx.onApproval

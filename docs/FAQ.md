@@ -138,6 +138,10 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 默认 `tools.approval = "ask"` 下：`read` 风险工具自动放行；`write`、`exec`、`privacy`、`network` 都需你批准。`tools.deny` 优先，`tools.allow` 或 `approval:"allow"` 可显式放行（CLI 的 `--yes` 也会自动批准）。**`clipboard_read` 属于 `privacy` 风险**，因为剪贴板里可能有密码、令牌、验证码，且内容会随下一轮请求发给模型服务商。
 
+### 什么是「默认权限」和「完全权限」？怎么切换？
+
+每个会话独立保存 `access`。**默认权限（Default Access）**下每次非只读工具调用都按 `tools.approval` 策略审批；**完全权限（Full Access）**下当前会话内需要审批的工具调用会自动放行（审计记录 `approval_decision`，`reason:'access:full'`），不再弹出审批卡片。切换方式：Web/桌面端输入框右侧的「默认权限 / 完全权限」开关；CLI `spa chat` 内输入 `/access full` 或 `/access default`；或 `spa sessions access <id> <default|full>`；REST 为 `PATCH /api/sessions/:id {access}`，`POST /api/chat` 也可带 `access`。完全权限**不会**关闭安全边界：`tools.deny`、`denyRules`、`preToolUse deny`、`approval mode: deny`、参数校验与工作区路径限制仍然生效；会话切回默认权限后下一次运行立即恢复逐次审批；委派 Worker 继承父会话的权限。请只在可信会话中开启完全权限。
+
 ### 审批时我到底批准了什么？
 
 在 Web/Desktop 的审批卡里展开「查看调用参数」可以看到完整 JSON；CLI 最多展示 8000 字符，超出会截断并明确警告「批准表示你同意未展示的内容」。请求超时（约 180 秒）、取消或关闭页面会自动拒绝。若执行 `shell_exec`，批准意味着以你的用户权限执行该命令——请像审查自己终端里的命令一样核对它。
@@ -219,7 +223,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 264 个测试（macOS 实测 262 通过、2 项平台专用用例跳过）
+npm test              # 271 个测试（macOS 实测 269 通过、2 项平台专用用例跳过）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

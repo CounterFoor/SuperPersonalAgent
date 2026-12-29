@@ -450,6 +450,9 @@ export class Agent {
       session = memory.createSession({ model: provider.model });
     }
     sessionId = session.id;
+    // Conversation-level permission mode persisted on the session:
+    // 'default' keeps the normal approval policy, 'full' auto-approves tools.
+    const sessionAccess = session.access === 'full' ? 'full' : 'default';
 
     const userId = `user-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     void userId;
@@ -1126,6 +1129,7 @@ export class Agent {
         try {
           return await registry.execute(tc.name, parsedArgs, {
             sessionId,
+            access: sessionAccess,
             signal: runSignal,
             memory,
             workspace: this.workspace,

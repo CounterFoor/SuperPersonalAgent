@@ -191,6 +191,10 @@
               <div class="composer-bar">
                 <span id="composer-hint" class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
                 <div class="composer-actions">
+                  <div id="access-toggle" class="access-toggle" role="radiogroup" aria-label="对话权限" data-access="default">
+                    <button type="button" class="access-option" data-access="default" role="radio" aria-checked="true" title="默认权限（Default Access）：只读工具自动放行，其他工具调用前需要你批准">默认权限</button>
+                    <button type="button" class="access-option" data-access="full" role="radio" aria-checked="false" title="完全权限（Full Access）：本对话中的工具调用不再逐个请求批准（拒绝规则与工作区边界仍然生效）">完全权限</button>
+                  </div>
                   <button id="btn-stop" class="stop-btn" type="button" hidden title="停止生成" aria-label="停止生成">
                     <svg class="icon"><use href="#i-stop"></use></svg><span>停止</span>
                   </button>
