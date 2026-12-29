@@ -385,7 +385,7 @@ npm run demo:serve              # 离线 mock 模型常驻演示服务（Ctrl+C 
 node --check src/web/app.js && node --check desktop/main.cjs && node --check desktop/preload.cjs
 ```
 
-测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入。所有测试使用临时目录与本地 mock 服务，**无真实网络、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS 的 Node 24.x 上运行核心测试套件。
+测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入。所有测试使用临时目录与本地 mock 服务，**无真实网络、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS（Intel x64 与 Apple Silicon arm64）的 Node 24.x 上运行核心测试套件，并校验 macOS runner 架构与标签一致。
 
 ## 平台状态（诚实声明）
 
