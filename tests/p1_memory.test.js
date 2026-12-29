@@ -305,7 +305,10 @@ test('S22 audit filters, count, prune', async (t) => {
   assert.equal(store.getAuditCount(), 2);
   // Idempotent: pruning again deletes nothing.
   assert.equal(store.pruneAudit({ maxEntries: 2, retentionDays: 36500 }).deleted, 0);
-  // Retention deletes everything older than the cutoff.
+  // Retention deletes everything older than the cutoff. Wait for the audit
+  // timestamps to fall strictly before the cutoff computed at prune time
+  // (same-millisecond inserts are not "older than now" and must be kept).
+  await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(store.pruneAudit({ maxEntries: 100, retentionDays: 0 }).deleted, 2);
 });
 
