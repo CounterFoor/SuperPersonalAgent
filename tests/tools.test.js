@@ -53,7 +53,9 @@ async function setupWorkspace(t, toolsConfig = {}) {
   const registry = new ToolRegistry({ config, workspace, memory });
   registry.registerMany(createBuiltinTools({ workspace, memory, config }));
   t.after(async () => {
-    await fs.rm(workspace, { recursive: true, force: true });
+    // A timed-out shell child and its descendants can hold the workspace as cwd
+    // briefly after they are killed (notably on Windows CI); retry EBUSY/EPERM.
+    await fs.rm(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
   return { workspace, memory, config, registry };
 }
@@ -566,6 +568,8 @@ test('shell_exec kills descendant processes on timeout', async (t) => {
   const res = await registry.execute('shell_exec', { command: cmd, timeout_ms: 250 });
   assert.equal(res.ok, false);
   assert.match(res.error, /超时|取消/);
-  await new Promise((r) => setTimeout(r, 1700));
+  // Give the grandchild enough time to run its write if it were still alive;
+  // 1.7s was too tight on slow CI runners (PowerShell startup eats the margin).
+  await new Promise((r) => setTimeout(r, 2500));
   assert.equal(fsSync.existsSync(marker), false, 'grandchild should be killed with the process tree');
 });
