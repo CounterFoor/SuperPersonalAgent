@@ -15,7 +15,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        # The arm64 macOS hosted-runner pool (macos-latest) can queue for over
+        # 15 minutes and cancel jobs before a runner is assigned. Tests are pure
+        # Node (npm ci --ignore-scripts), so pin the Intel macOS runner pool.
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
         node-version: [24.x]
     steps:
       - name: Checkout
