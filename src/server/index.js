@@ -26,6 +26,7 @@ import { createProvider } from '../providers/index.js';
 import { ToolRegistry, createBuiltinTools } from '../tools/index.js';
 import { McpManager } from '../mcp/client.js';
 import { Agent } from '../core/agent.js';
+import { SkillStore } from '../skills/index.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -298,6 +299,11 @@ export async function startServer(opts = {}) {
     try { memory.close(); } catch { /* ignore */ }
     throw err;
   }
+  let skills = opts.skills || null;
+  if (!skills) {
+    skills = new SkillStore({ dir: config.skills?.dir || path.join(home, 'skills') });
+    try { await skills.init(); } catch { /* skill store is optional */ }
+  }
 
   // --- MCP servers (failures are isolated and reported in /api/state) -------------
   let mcpManager = opts.mcpManager || null;
@@ -549,6 +555,7 @@ export async function startServer(opts = {}) {
           memory,
           provider,
           registry,
+          skills,
           config,
           workspace: config.agent.workspace,
           onApproval: requestApproval,
@@ -574,7 +581,15 @@ export async function startServer(opts = {}) {
             },
           });
         } catch { /* best effort */ }
-        emit({ type: 'done', sessionId: session.id, answer: result.answer, usage: result.usage });
+        emit({
+          type: 'done',
+          sessionId: session.id,
+          answer: result.answer,
+          usage: result.usage,
+          taskId: result.taskId ?? null,
+          task: result.task ?? null,
+          verification: result.verification ?? null,
+        });
       } catch (err) {
         if (controller.signal.aborted || err?.name === 'AbortError' || err?.code === 'ABORTED') {
           emit({ type: 'cancelled', runId });
@@ -624,9 +639,10 @@ export async function startServer(opts = {}) {
       const q = (url.searchParams.get('q') || '').trim();
       const limit = parseLimit(url.searchParams.get('limit'), 50);
       const kind = url.searchParams.get('kind') || null;
+      const status = url.searchParams.get('status') || null;
       const memories = q
-        ? await memory.searchMemories(q, { k: limit, ...(kind ? { kind } : {}) })
-        : memory.listMemories({ limit, ...(kind ? { kind } : {}) });
+        ? await memory.searchMemories(q, { k: limit, ...(kind ? { kind } : {}), ...(status ? { status } : {}) })
+        : memory.listMemories({ limit, ...(kind ? { kind } : {}), ...(status ? { status } : {}) });
       return sendJson(res, 200, { memories });
     }
     if (pathname === '/api/memories' && method === 'POST') {
@@ -658,6 +674,18 @@ export async function startServer(opts = {}) {
       const id = decodeParam(memMatch[1]);
       const ok = memory.deleteMemory(id);
       return sendJson(res, 200, { ok: Boolean(ok) });
+    }
+    const memDecision = /^\/api\/memories\/([^/]+)\/(approve|reject)$/.exec(pathname);
+    if (memDecision && method === 'POST') {
+      const id = decodeParam(memDecision[1]);
+      const body = await readJsonBody(req);
+      const updated = memDecision[2] === 'approve'
+        ? memory.approveMemory(id, {
+          replaceIds: Array.isArray(body.replaceIds) ? body.replaceIds : [],
+        })
+        : memory.rejectMemory(id, { reason: typeof body.reason === 'string' ? body.reason : '' });
+      if (!updated) throw new HttpError(404, '待确认记忆不存在');
+      return sendJson(res, 200, { ok: true, memory: updated });
     }
 
     // --- Profile ---

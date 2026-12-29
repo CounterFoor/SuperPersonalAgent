@@ -685,16 +685,23 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
       },
       handler: async (args, ctx) => {
         const memory = requireMemory(ctx);
-        if (typeof memory.addMemory !== 'function') throw new Error('memory.addMemory 不可用');
-        const result = await memory.addMemory({
+        const mode = ctx?.config?.memory?.governance?.mode ?? 'proposal';
+        const useProposal = mode !== 'off' && !ctx?.explicitRemember
+          && typeof memory.proposeMemory === 'function';
+        if (!useProposal && typeof memory.addMemory !== 'function') throw new Error('memory.addMemory 不可用');
+        const payload = {
           content: args.content,
           kind: args.kind,
           importance: args.importance,
           source: 'agent',
-        });
+        };
+        const result = useProposal
+          ? await memory.proposeMemory({ ...payload, confidence: args.importance ?? 0.6 })
+          : await memory.addMemory(payload);
         return {
           id: result?.id ?? result?.memory?.id ?? null,
           action: result?.action ?? 'unknown',
+          status: result?.status ?? result?.memory?.status ?? 'active',
         };
       },
     },
@@ -714,6 +721,40 @@ export function createBuiltinTools({ workspace = '', memory = null, config = {},
         if (typeof memory.deleteMemory !== 'function') throw new Error('memory.deleteMemory 不可用');
         const deleted = await memory.deleteMemory(args.id);
         return { id: args.id, found: Boolean(deleted), message: deleted ? '已删除该记忆' : '未找到该记忆' };
+      },
+    },
+    {
+      name: 'skill_list',
+      description: '列出本地技能库中已安装的技能（名称、描述、标签、使用统计）。',
+      risk: 'read',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      handler: async (args, ctx) => {
+        const skills = ctx?.skills;
+        if (!skills) return { skills: [], message: '技能库未启用' };
+        const items = await skills.list();
+        return { skills: items };
+      },
+    },
+    {
+      name: 'skill_load',
+      description: '按名称加载一个本地技能的完整说明，然后按其中的步骤执行任务。',
+      risk: 'read',
+      parameters: {
+        type: 'object',
+        properties: {
+          name: { type: 'string', description: '技能名称' },
+        },
+        required: ['name'],
+      },
+      handler: async (args, ctx) => {
+        const skills = ctx?.skills;
+        if (!skills) throw new Error('技能库未启用');
+        const skill = await skills.load(args.name);
+        if (!skill) throw new Error(`技能不存在：${args.name}`);
+        return skill;
       },
     },
     {

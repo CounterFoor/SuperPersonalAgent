@@ -81,7 +81,7 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 - `tools.approval`：`ask`（默认）| `allow`（自动批准全部未拒绝工具）| `deny`（除只读外全部拒绝）。
 - `tools.allow` / `tools.deny`：工具名精确匹配；`deny` 永远优先；`allow` 可跳过审批（**包括 `privacy` 工具**，请只放行你信任的工具）。
 - `tools.timeoutMs`（默认 30000）、`tools.maxOutputChars`（默认 12000）：工具超时与输出截断。
-- `memory.autoExtract`（默认 true）：是否在每轮结束后自动提取长期记忆。
+- `memory.autoExtract`（默认 true）：是否在每轮结束后自动提取长期记忆；`memory.governance.mode`（默认 `proposal`）决定抽取的记忆进入待确认队列（`proposal`）、直接写入（`auto`）还是关闭提案（`off`）。
 - `ui.hotkey` / `ui.alwaysOnTop` / `ui.hideOnBlur` / `ui.width` / `ui.height`：桌面壳行为。
 
 ### 改了配置需要重启吗？
@@ -111,7 +111,7 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 ### 自动提取会保存什么？会保存错误或恶意内容吗？
 
-模型每轮结束时被要求只输出 durable 的事实、偏好、画像更新（最多 6 条记忆 + 6 条画像），写入 `source:'reflection'`。它可能判断失误，也可能被间接提示词注入诱导写入不受欢迎的条目。缓解措施：记忆内容在系统提示中作为**不可信数据**包裹并转义，且写入记忆本身不会绕过工具审批。你可以在 Web 的「记忆」面板查看、搜索、删除每个条目；关闭自动提取用 `"memory": { "autoExtract": false }`。
+模型每轮结束时被要求只输出 durable 的事实、偏好、画像更新（最多 6 条记忆 + 6 条画像），写入 `source:'reflection'`。它可能判断失误，也可能被间接提示词注入诱导写入不受欢迎的条目。默认 `memory.governance.mode: "proposal"` 下，抽取的记忆进入「待确认」队列（不直接参与检索），需要在 Web 面板或 `node src/cli.js memory pending` / `approve <id>` / `reject <id>` 中批准或拒绝；拒绝的条目会被保留用于抑制相同内容的再次提案。`profile` 更新仍会自动保存。设为 `"auto"` 会跳过确认直接写入，`"off"` 或 `"memory": { "autoExtract": false }` 关闭抽取。记忆内容在系统提示中始终作为**不可信数据**包裹并转义；也可在 Web「记忆」面板查看、搜索、删除每个条目。
 
 ### 如何手动管理记忆？
 
@@ -139,7 +139,7 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 ### 内置有哪些工具？
 
-共 15 个：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`ingest_path`。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+共 17 个：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`ingest_path`、`skill_list`、`skill_load`。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
 
 ### 如何接入 MCP 工具？
 
@@ -202,7 +202,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 117 个测试（Windows 跳过 2 个 POSIX 权限用例）
+npm test              # 139 个测试（Windows 跳过 2 个 POSIX 权限用例）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

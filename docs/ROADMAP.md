@@ -1,35 +1,46 @@
 # SPA 路线图
 
-本文基于 [研究备忘录 §3 的 S1–S22 采纳建议](research/super-agent-ideas.md) 与 v0.1.0 实际代码状态编写。**所有列出的后续条目均为「未实现」**，不把已交付能力包装成规划。
+本文基于 [研究备忘录 §3 的 S1–S22 采纳建议](research/super-agent-ideas.md) 与实际代码状态编写。v0.1.0 之后的本次增量见下方「本次增量」；**后续方向中仅标注「部分实现」的条目已交付最小闭环，其余均为「未实现」**，不把已交付能力包装成规划。
+
+## 本次增量（v0.1.0 之后，尚未发版）
+
+| 能力 | 已交付内容 | 对应研究条目 |
+| --- | --- | --- |
+| 任务核验与自动修复闭环 | 每次运行持久化任务状态与证据；写操作、Shell 退出码等结果在收尾前核验；未通过时按 `agent.maxRepairAttempts` 带错误摘要重试，仍失败则以 `TASK_UNVERIFIED` 明确结束而非假装完成；CLI `spa task list/show/resume` 可查看并恢复历史任务；SSE `done` 事件携带 `taskId / task / verification` | S17（部分） |
+| 停滞检测 | 连续重复同一工具调用达到 `agent.stallThreshold` 次时中止当前运行、发出 `STALLED` 事件并把任务写为 `stalled` | S8（部分） |
+| 记忆治理 | 新增 `memory.governance.mode`（默认 `proposal`）：自动抽取的记忆进入待确认队列，Web 面板与 CLI（`spa memory pending/approve/reject`）可批准或拒绝；批准时可带 `replaceIds` 替换冲突旧记忆；`auto` 直接写入，`off` 关闭提案 | S14（部分） |
+| 可执行技能库 | `~/.spa/skills/<name>/SKILL.md`（frontmatter + 正文）、`SkillStore`、内置工具 `skill_list` / `skill_load`（渐进披露，按需加载正文）、使用统计（加载/成功/失败次数）、CLI `spa skills ...`（list/show/create/update/remove/import/record），并记录任务成功/失败结果 | S16（部分 / MVP） |
+
+未包含：从轨迹自动编译候选技能与版本演进（S16 剩余）、`validFrom/validTo/supersededReason` 与 `asOf` 检索（S14 剩余）、外部 Watchdog 进程与 `watchdog_stop` 审计事件（S8 剩余）、只读工具失败反思写入 `insight`（S17 剩余）。
 
 ## v0.1.0 已完成清单
 
 | 模块 | 已交付能力 |
 | --- | --- |
-| Agent Core | 单会话同步 Agentic Loop（`context.maxSteps = 24`）、流式文本/思考/工具调用、顺序工具执行、滚动对话摘要压缩（`context.maxChars = 48000`）、每轮自动记忆与档案抽取（`memory.autoExtract`）、取消运行中任务 |
+| Agent Core | 单会话同步 Agentic Loop（`context.maxSteps = 24`）、流式文本/思考/工具调用、顺序工具执行、滚动对话摘要压缩（`context.maxChars = 48000`）、每轮自动记忆与档案抽取（`memory.autoExtract`）、任务核验/自动修复/停滞检测、取消运行中任务 |
 | 模型层 | `openai-compatible`（Ollama / OpenAI / DeepSeek / OpenRouter / LM Studio / 任意兼容端点）与 `anthropic` 两类 Provider；SSE 解析、分片工具调用拼接、429/5xx 有限重试、token 统计、错误脱敏 |
-| 记忆子系统 | SQLite WAL 单库 `spa.db`；`hashed` 离线 384 维特征向量与可选 OpenAI 兼容 `/embeddings`；FTS5 trigram + 向量混合检索与四因子打分；同 kind 去重、相似自动链接、`supersedeMemory`、用户档案 `profile`、会话消息与摘要、追加式 `audit`、JSON 导出 |
-| 工具系统 | `ToolRegistry` 参数校验、超时与输出截断、五级风险（`read`/`write`/`exec`/`privacy`/`network`；默认仅 `read` 自动放行，`clipboard_read` 属 `privacy`，显式 `allow` 可放行）与 `ask`/`allow`/`deny` 审批、allow/deny 列表、工作区边界/符号链接逃逸检查/Windows ADS 拒绝；15 个内置工具（文件、Shell、HTTP、剪贴板、时间、记忆/档案、文档导入）；超时或取消时终止进程树、`ingest_path` 可取消并检查单文件元数据 |
+| 记忆子系统 | SQLite WAL 单库 `spa.db`；`hashed` 离线 384 维特征向量与可选 OpenAI 兼容 `/embeddings`；FTS5 trigram + 向量混合检索与四因子打分；同 kind 去重、相似自动链接、`supersedeMemory`、用户档案 `profile`、会话消息与摘要、追加式 `audit`、JSON 导出；记忆提案待确认队列与批准/拒绝/冲突替换 |
+| 工具系统 | `ToolRegistry` 参数校验、超时与输出截断、五级风险（`read`/`write`/`exec`/`privacy`/`network`；默认仅 `read` 自动放行，`clipboard_read` 属 `privacy`，显式 `allow` 可放行）与 `ask`/`allow`/`deny` 审批、allow/deny 列表、工作区边界/符号链接逃逸检查/Windows ADS 拒绝；17 个内置工具（文件、Shell、HTTP、剪贴板、时间、记忆/档案、文档导入、技能 `skill_list` / `skill_load`）；超时或取消时终止进程树、`ingest_path` 可取消并检查单文件元数据 |
 | MCP 桥接 | 零依赖 stdio JSON-RPC `2024-11-05` 客户端与 `McpManager`；`mcp__<server>__<tool>` 命名、tools/list 分页、ping 响应、失败隔离、Windows 子进程树清理、4MB stdout 上限、stderr/错误摘要截断与脱敏 |
 | 服务与 API | 本地 HTTP/SSE（默认 `127.0.0.1:8765`）、Host 检查、精确同源 `Origin` 校验（拒绝 `Origin: null` 与跨端口 loopback）与变更请求强制 `application/json`（CSRF 防护）、静态文件 `realpath` 边界、未预期错误泛化、180s 审批超时、会话/消息/记忆/档案/工具/审计 API、`/healthz` |
 | 三种入口 | CLI（init/doctor/chat/ask/serve/desktop/memory/profile/sessions/tools/ingest）、纯静态中文 Web UI（SSE 流式渲染、审批卡片、记忆与档案面板）、Electron 无边框悬浮窗（全局热键 + 托盘 + 置顶 + 失焦隐藏） |
 | 安全与隐私 | 记忆/摘要不可信数据定界与转义、CLI 完整参数审批（上限 8000 字符并提示未显示部分）、`ingest` 最小权限、POSIX 目录 `0700`/数据库 `0600`、embedding 密钥按调用解析与错误脱敏、Web UI 所有非 GET 请求统一 JSON Content-Type；独立审计 14 条发现（4 Medium / 8 Low / 2 Info）除 W13-13 为已知限制外均已修复/加固，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
-| 质量验证 | 117 项 hermetic 自动化测试（115 通过、0 失败、2 项 POSIX 专用权限断言在 Windows 跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS/Linux 真机与真实远程模型 API 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+| 质量验证 | 139 项 hermetic 自动化测试（137 通过、0 失败、2 项 POSIX 专用权限断言在 Windows 跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS/Linux 真机与真实远程模型 API 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
 
-已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证且 `autoExtract` 自动写入无逐条确认；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
+已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证，抽取记忆默认进入待确认队列但 `profile` 更新与原始对话仍自动保存（`memory.governance.mode: "auto"` 可跳过提案确认）；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 
-## 后续方向（均标注「未实现」）
+## 后续方向（未实现部分）
 
 ### P1：投入产出比最高的补齐
 
 | 编号 | 主题 | 状态 | 计划内容 |
 | --- | --- | --- | --- |
 | S9 | Core / Recall / Archival 显式分层 | **未实现** | 把 `profile` 升级为带字符上限的多块结构（如 `human` / `persona` / `active_task`），在系统提示中注入 `memoryStats()` 统计；新增 `profile_patch` 工具 |
-| S14 | 记忆冲突与时序有效性 | **未实现** | `memories` 增加 `validFrom` / `validTo` / `supersededReason`；抽取输出 `add`/`update`/`invalidate` 操作，自动 `supersedeMemory` 关闭矛盾旧记忆，检索支持 `asOf` |
-| S17 | 失败反思与自修正闭环 | **未实现** | 只读工具失败时允许一次带错误摘要的 `reflection_step` 重新规划，把教训写为 `insight` 记忆；提供结果校验工具 |
+| S14 | 记忆冲突与时序有效性 | **部分实现** | 已实现：默认提案队列、批准/拒绝、批准时可 `replaceIds` 替换冲突旧记忆。未实现：`memories` 的 `validFrom` / `validTo` / `supersededReason`、抽取自动输出 `add`/`update`/`invalidate`、检索 `asOf` |
+| S17 | 失败反思与自修正闭环 | **部分实现** | 已实现：写操作/Shell 退出码等结果核验、未通过带错误摘要自动重试（`agent.maxRepairAttempts`）、仍失败报 `TASK_UNVERIFIED`、任务状态持久化与恢复。未实现：只读工具失败时写入 `insight` 记忆的 `reflection_step` |
 | S18 | 确定性 Hooks 与命令级策略 | **未实现** | `config.tools.hooks`（`preToolUse`/`postToolUse`/`stop`）与 `denyRules`，支持 `shell_exec` 命令模式匹配，在 `ToolRegistry.execute` 内确定性阻断 |
 | S19 | 并行安全工具调用 | **未实现** | `context.maxParallelToolCalls`，标记只读工具 `parallelSafe`，并行执行只读、写/exec 作屏障；SSE 用 `id` 配对 |
-| S8 | 外部 Watchdog / 停滞检测 | **未实现** | 记录每步 `lastProgressAt` 与重复工具调用哈希，连续无进展则中断并写 `audit({type:'watchdog_stop'})` |
+| S8 | 外部 Watchdog / 停滞检测 | **部分实现** | 已实现：连续重复工具调用达到 `agent.stallThreshold` 次时中断当前运行、发 `STALLED` 事件并写入任务 `stalled` 状态。未实现：外部 Watchdog 进程、`lastProgressAt`、`audit({type:'watchdog_stop'})` |
 | S3 | Inline & Spill 上下文与链式召回 | **未实现** | 上下文装配改为「内联 ID + 首段摘要，超预算 Spill 到 `memory_search` 续读入口」；检索返回 `nextCursor` / `linkedIds` 支持多跳 |
 | S5 | 异步 `start()` / `stop()` 与后台作业 | **未实现** | `shell_exec.run_in_background` + `job_output` / `job_list` / `job_kill`；运行中允许继续提交新消息 |
 | S1 | Router / Worker 双层与任务委派 | **未实现** | `Task` / `Worker` 与 `delegated_run` 工具，Worker 独立 `sessionId` 与受限工具集，只回传摘要；多 run 并发与 `POST /api/tasks` |
@@ -40,7 +51,7 @@
 | 编号 | 主题 | 状态 | 计划内容 |
 | --- | --- | --- | --- |
 | S10 | 离线 Dreaming / Sleep-time | **未实现** | `src/memory/dreaming.js` + `POST /api/dream`，空闲时对照消息校验记忆、合并重复、关闭矛盾、生成 `insight`，预览确认后应用 |
-| S16 | 可执行技能库与自编译 | **未实现** | `skills/` 与 `SKILL.md` 渐进披露、`skill_list` / `skill_load`；从已验证轨迹编译候选技能，人工准入并版本化 |
+| S16 | 可执行技能库与自编译 | **部分实现（MVP）** | 已实现：`~/.spa/skills/<name>/SKILL.md`、frontmatter 解析、`skill_list` / `skill_load` 渐进披露、使用统计（加载/成功/失败）、CLI `skills` 管理、按任务结果记录技能成效。未实现：从已验证轨迹自动编译候选技能、人工准入队列与版本演进 |
 | S4 | 受控主动执行 | **未实现** | `agent.proactive`（默认关闭），仅对高置信候选做只读准备并入 `source:'proactive'` 记忆，经用户确认后交付；SSE `proactive_suggestion` |
 | S2 | Thread / Trigger 订阅直通 | **未实现** | `threads` / `subscriptions` / `triggers` 表与 Fast Path / Slow Path 事件分发 |
 | S13 | 记忆链接演化与类型化关系 | **未实现** | `supports` / `contradicts` / `causes` / `refines` 关系、按 relation 过滤、`evolveMemory(id)` 并写审计留痕 |

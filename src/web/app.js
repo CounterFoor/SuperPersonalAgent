@@ -55,6 +55,8 @@ const el = {
   memoryCount: $('memory-count'),
   memorySearch: $('memory-search'),
   memoryList: $('memory-list'),
+  pendingMemoryCount: $('pending-memory-count'),
+  pendingMemoryList: $('pending-memory-list'),
   profileForm: $('profile-form'),
   profileKey: $('profile-key'),
   profileValue: $('profile-value'),
@@ -90,6 +92,7 @@ const state = {
   streamToken: 0,            // invalidate callbacks from an aborted/stale run
   loadToken: 0,              // invalidate stale session-history responses
   memoryToken: 0,
+  pendingActions: new Set(), // memory ids with an approve/reject request in flight
   lastUserMessage: '',
   run: null,                 // render state for current streamed answer
 };
@@ -1097,27 +1100,31 @@ function statCard(label, value, icon, sub = '', small = false) {
 
 function renderMemoryStats(memory) {
   const total = memory?.total ?? 0;
+  const pending = memory?.pending ?? 0;
   const byKind = memory?.byKind || {};
   const kindChips = Object.entries(byKind).filter(([, n]) => n > 0)
     .map(([k, n]) => `<span class="chip"><b>${esc(KIND_LABELS[k] || k)}</b><span>${n}</span></span>`).join('');
   el.memoryStats.innerHTML = statCard('记忆总数', total, 'brain', '去重后的有效记忆')
     + statCard('用户档案', memory?.profileEntries ?? 0, 'shield', '核心身份与长期设定')
+    + statCard('待确认记忆', pending, 'clock', '等待你确认后写入长期记忆')
     + `<div class="stat-card"><div class="stat-label">${svgIcon('spark')}<span>类型分布</span></div><div class="kind-chips">${kindChips || '<span class="stat-sub">暂无记忆</span>'}</div></div>`;
 }
 
 async function loadMemoryPanel() {
   const token = ++state.memoryToken;
   try {
-    const [srv, memRes, profRes] = await Promise.all([
+    const [srv, memRes, profRes, pendingRes] = await Promise.all([
       api('/api/state'),
       api(`/api/memories?q=${encodeURIComponent(el.memorySearch.value.trim())}&limit=60`),
       api('/api/profile'),
+      api('/api/memories?status=pending&limit=50'),
     ]);
     if (token !== state.memoryToken) return;
     state.srv = srv;
     renderStateInfo();
     renderMemoryStats(srv.memory);
     renderMemoryList(Array.isArray(memRes?.memories) ? memRes.memories : []);
+    renderPendingMemoryList(Array.isArray(pendingRes?.memories) ? pendingRes.memories : []);
     renderProfileList(Array.isArray(profRes?.profile) ? profRes.profile : []);
   } catch (err) {
     if (token !== state.memoryToken) return;
@@ -1150,6 +1157,78 @@ function renderMemoryList(memories) {
       </div>
     </article>`;
   }).join('');
+}
+
+function renderPendingMemoryList(memories) {
+  const list = Array.isArray(memories) ? memories : [];
+  el.pendingMemoryCount.textContent = String(list.length);
+  if (!list.length) {
+    el.pendingMemoryList.innerHTML = '<div class="empty-box pending-memory-empty">暂无待确认记忆</div>';
+    return;
+  }
+  el.pendingMemoryList.innerHTML = list.map((m) => {
+    const id = m.id == null ? '' : String(m.id);
+    const kindLabel = KIND_LABELS[m.kind] || m.kind || '事实';
+    const source = m.source == null ? '' : String(m.source);
+    const scope = m.scope == null ? '' : String(m.scope);
+    const confidence = typeof m.confidence === 'number' && Number.isFinite(m.confidence)
+      ? `${Math.round(Math.max(0, Math.min(1, m.confidence)) * 100)}%`
+      : '';
+    const conflictWith = Array.isArray(m.conflictWith)
+      ? m.conflictWith.filter((cid) => cid != null && String(cid) !== '').map(String)
+      : [];
+    const conflictReason = m.conflictReason == null ? '' : String(m.conflictReason);
+    const conflictHtml = conflictWith.length
+      ? `<div class="pending-conflict">
+          ${svgIcon('alert')}
+          <span>与既有记忆冲突：${conflictWith.map((cid) => `<code>${esc(cid)}</code>`).join('、')}</span>
+          ${conflictReason ? `<div class="pending-conflict-reason">${esc(conflictReason)}</div>` : ''}
+        </div>`
+      : (conflictReason
+        ? `<div class="pending-conflict">${svgIcon('alert')}<span>${esc(conflictReason)}</span></div>`
+        : '');
+    const busy = state.pendingActions.has(id);
+    const disabled = busy ? ' disabled' : '';
+    return `<article class="memory-item pending-memory-item" role="listitem" data-id="${esc(id)}">
+      <div class="memory-top">
+        <span class="kind-badge">${esc(kindLabel)}</span>
+        ${source ? `<span class="source-badge pending-source">来源 ${esc(source)}</span>` : ''}
+        ${confidence ? `<span class="source-badge pending-confidence">置信度 ${esc(confidence)}</span>` : ''}
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(m.createdAt || m.updatedAt))}</span>
+      </div>
+      <div class="memory-content pending-memory-content">${esc(m.content || '')}</div>
+      ${scope ? `<div class="pending-memory-meta"><span class="pending-meta-item">范围：${esc(scope)}</span></div>` : ''}
+      ${conflictHtml}
+      <div class="pending-memory-actions">
+        <button class="primary-btn pending-accept-btn" type="button" data-action="accept-pending"${disabled}>接受</button>
+        <button class="mini-danger pending-reject-btn" type="button" data-action="reject-pending"${disabled}>拒绝</button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+async function decidePendingMemory(id, action, card) {
+  const key = String(id ?? '');
+  if (!key || state.pendingActions.has(key)) return;
+  state.pendingActions.add(key);
+  const buttons = card ? [...card.querySelectorAll('button')] : [];
+  buttons.forEach((b) => { b.disabled = true; });
+  try {
+    if (action === 'accept') {
+      await api(`/api/memories/${encodeURIComponent(key)}/approve`, { method: 'POST', body: {} });
+      toast('已接受记忆', 'ok');
+    } else {
+      await api(`/api/memories/${encodeURIComponent(key)}/reject`, { method: 'POST', body: { reason: '用户拒绝' } });
+      toast('已拒绝记忆', 'ok');
+    }
+  } catch (err) {
+    state.pendingActions.delete(key);
+    buttons.forEach((b) => { b.disabled = false; });
+    toast(`${action === 'accept' ? '接受' : '拒绝'}记忆失败：${err.message}`, 'error');
+    return;
+  }
+  state.pendingActions.delete(key);
+  await loadMemoryPanel();
 }
 
 function renderProfileList(entries) {
@@ -1453,6 +1532,15 @@ function bindEvents() {
     if (!btn) return;
     const id = btn.closest('.memory-item')?.dataset.id;
     if (id) removeMemory(id);
+  });
+  el.pendingMemoryList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    const card = btn.closest('.pending-memory-item');
+    const id = card?.dataset.id;
+    if (!id) return;
+    if (btn.dataset.action === 'accept-pending') decidePendingMemory(id, 'accept', card);
+    else if (btn.dataset.action === 'reject-pending') decidePendingMemory(id, 'reject', card);
   });
   el.profileForm.addEventListener('submit', (e) => { e.preventDefault(); saveProfile(); });
   el.profileList.addEventListener('click', (e) => {

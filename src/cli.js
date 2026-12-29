@@ -28,6 +28,7 @@ import { ToolRegistry, createBuiltinTools } from './tools/index.js';
 import { McpManager } from './mcp/client.js';
 import { Agent } from './core/agent.js';
 import { startServer } from './server/index.js';
+import { SkillStore } from './skills/index.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -62,7 +63,7 @@ function flagBool(v) {
 
 // Switches that never take a value. Without this whitelist `spa ask --json "你好"`
 // would consume "你好" as the value of --json and leave no question behind.
-const BOOLEAN_FLAGS = new Set(['help', 'json', 'no-extract', 'open', 'smoke', 'version', 'y', 'yes']);
+const BOOLEAN_FLAGS = new Set(['help', 'json', 'no-extract', 'open', 'smoke', 'version', 'y', 'yes', 'overwrite', 'ok', 'fail']);
 
 function parseArgs(args) {
   const positional = [];
@@ -189,6 +190,8 @@ async function openRuntime({ home, connectMcp = false, configOverride = null } =
   try {
     const registry = new ToolRegistry({ config, workspace: config.agent.workspace, memory });
     registry.registerMany(createBuiltinTools({ workspace: config.agent.workspace, memory, config }));
+    const skills = new SkillStore({ dir: config.skills?.dir || path.join(root, 'skills') });
+    try { await skills.init(); } catch { /* skills are optional */ }
     let mcpManager = null;
     if (connectMcp && config.mcp?.servers && Object.keys(config.mcp.servers).length > 0) {
       mcpManager = new McpManager({
@@ -215,7 +218,7 @@ async function openRuntime({ home, connectMcp = false, configOverride = null } =
       try { await mcpManager?.closeAll(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
     };
-    return { config, memory, registry, mcpManager, getProvider, close, home: root };
+    return { config, memory, registry, skills, mcpManager, getProvider, close, home: root };
   } catch (err) {
     try { memory.close(); } catch { /* ignore */ }
     throw err;
@@ -261,10 +264,15 @@ function printHelp() {
   out('  spa memory forget <id>');
   out('  spa memory stats');
   out('  spa memory export [--out <文件>]');
+  out('  spa memory pending [--limit 20]        查看待确认的记忆提案');
+  out('  spa memory approve <id> | reject <id> [--reason <原因>]');
   out('  spa profile list | set <key> "<value>" [--importance 0.8] | delete <key>');
   out('');
   out(bold('工具与会话'));
   out('  spa tools                    列出内置工具与 MCP 工具');
+  out('  spa task list | show <id> | resume <id>   查看/恢复可中断续跑的任务');
+  out('  spa skills list | show <name> | create <name> --description <描述> [--body <正文>]');
+  out('  spa skills update <name> | remove <name> | import <路径...> | record <name> --ok|--fail');
   out('  spa ingest <路径...>         把文本文件/目录索引进长期记忆（document 分块）');
   out('  spa sessions list | show <id> | rename <id> "<标题>" | delete <id> | export <id> [--out <文件>]');
   out('');
@@ -514,6 +522,7 @@ async function runOneShot(text, flags) {
       memory: runtime.memory,
       provider,
       registry: runtime.registry,
+      skills: runtime.skills,
       config: runtime.config,
       workspace: runtime.config.agent.workspace,
       onApproval: async ({ tool, args, risk }) => {
@@ -606,7 +615,7 @@ async function cmdChat(positional, flags) {
   }
 
   const runtime = await openRuntime({ home: flags.home, connectMcp: true });
-  const { config, memory, registry } = runtime;
+  const { config, memory, registry, skills } = runtime;
   const autoApprove = flagBool(flags.yes) || flagBool(flags.y);
   let providerName = typeof flags.provider === 'string' && flags.provider ? flags.provider : config.provider;
   let provider = runtime.getProvider(providerName);
@@ -756,6 +765,7 @@ async function cmdChat(positional, flags) {
       memory,
       provider,
       registry,
+      skills,
       config,
       workspace: config.agent.workspace,
       onApproval: approve,
@@ -882,7 +892,7 @@ async function cmdMemory(positional, flags) {
   const sub = positional[0] || 'list';
   const rest = positional.slice(1);
   if (sub === 'help' || sub === '--help') {
-    out('用法：spa memory list | search <查询> | add <内容> | forget <id> | stats | export');
+    out('用法：spa memory list | search <查询> | add <内容> | forget <id> | stats | export | pending | approve <id> | reject <id>');
     return;
   }
   const runtime = await openRuntime({ home: flags.home });
@@ -893,13 +903,18 @@ async function cmdMemory(positional, flags) {
       const memories = memory.listMemories({
         limit,
         ...(typeof flags.kind === 'string' ? { kind: flags.kind } : {}),
+        ...(typeof flags.status === 'string' ? { status: flags.status } : {}),
       });
       printMemoryList(memories);
     } else if (sub === 'search') {
       const query = rest.join(' ').trim();
       if (!query) throw new Error('用法：spa memory search "<查询>"');
       const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 10;
-      const memories = await memory.searchMemories(query, { k: limit, ...(typeof flags.kind === 'string' ? { kind: flags.kind } : {}) });
+      const memories = await memory.searchMemories(query, {
+        k: limit,
+        ...(typeof flags.kind === 'string' ? { kind: flags.kind } : {}),
+        ...(typeof flags.status === 'string' ? { status: flags.status } : {}),
+      });
       printMemoryList(memories, { showScore: true });
     } else if (sub === 'add') {
       let content = rest.join(' ').trim();
@@ -927,6 +942,26 @@ async function cmdMemory(positional, flags) {
       out(ok ? green(`已删除记忆 ${id}`) : yellow(`未找到记忆 ${id}`));
     } else if (sub === 'stats') {
       out(JSON.stringify(memory.memoryStats(), null, 2));
+    } else if (sub === 'pending') {
+      const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 30;
+      const memories = memory.listMemories({ limit, status: 'pending' });
+      if (!memories.length) out(dim('（没有待确认的记忆提案）'));
+      for (const m of memories) {
+        const conf = typeof m.confidence === 'number' ? ` conf=${m.confidence.toFixed(2)}` : '';
+        out(`- ${formatMemoryLine(m)}${dim(conf)}${m.conflictReason ? dim(`  冲突：${truncate(m.conflictReason, 80)}`) : ''}`);
+      }
+    } else if (sub === 'approve') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa memory approve <id>');
+      const updated = memory.approveMemory(id, {});
+      if (!updated) throw new Error(`未找到待确认记忆：${id}`);
+      out(green(`已确认记忆 ${id}`));
+    } else if (sub === 'reject') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa memory reject <id> [--reason <原因>]');
+      const updated = memory.rejectMemory(id, { reason: typeof flags.reason === 'string' ? flags.reason : '' });
+      if (!updated) throw new Error(`未找到待确认记忆：${id}`);
+      out(yellow(`已拒绝记忆 ${id}`));
     } else if (sub === 'export') {
       const data = memory.exportData();
       if (flags.out === '-') {
@@ -1131,6 +1166,149 @@ async function cmdIngest(positional, flags) {
   }
 }
 
+async function cmdSkills(positional, flags) {
+  const sub = positional[0] || 'list';
+  const rest = positional.slice(1);
+  const home = path.resolve(flags.home || resolveHome());
+  const config = loadConfig({ home, env: process.env });
+  const skills = new SkillStore({ dir: config.skills?.dir || path.join(home, 'skills') });
+  await skills.init();
+  if (sub === 'list') {
+    const items = skills.list();
+    if (flagBool(flags.json)) { out(JSON.stringify({ skills: items }, null, 2)); return; }
+    if (!items.length) { out(dim('（还没有技能；可用 spa skills create <name> --description <描述> --body <正文> 创建）')); return; }
+    for (const s of items) {
+      const stats = s.usage ? ` loads=${s.usage.loads} ok=${s.usage.successes} fail=${s.usage.failures}` : '';
+      out(`- ${cyan(s.name)}  ${truncate(s.description, 110)}${dim(stats)}`);
+    }
+  } else if (sub === 'show' || sub === 'get' || sub === 'load') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：spa skills show <name>');
+    const skill = sub === 'load' ? skills.load(name) : skills.get(name);
+    if (!skill) throw new Error(`技能不存在：${name}`);
+    if (flagBool(flags.json)) { out(JSON.stringify(skill, null, 2)); return; }
+    out(bold(`${skill.name}  v${skill.version || '1.0.0'}`));
+    out(dim(skill.description));
+    if (skill.tags?.length) out(dim(`tags: ${skill.tags.join(', ')}`));
+    out('');
+    out(skill.body);
+  } else if (sub === 'create') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：spa skills create <name> --description <描述> [--body <正文>] [--overwrite]');
+    const description = typeof flags.description === 'string' ? flags.description : '';
+    const body = typeof flags.body === 'string' ? flags.body : description;
+    const tags = typeof flags.tags === 'string' ? flags.tags.split(',').map((t) => t.trim()).filter(Boolean) : [];
+    const skill = skills.create({
+      name,
+      description,
+      body,
+      version: typeof flags.version === 'string' ? flags.version : undefined,
+      tags,
+      risk: typeof flags.risk === 'string' ? flags.risk : undefined,
+      whenToUse: typeof flags.when === 'string' ? flags.when : '',
+      overwrite: flagBool(flags.overwrite),
+    });
+    out(green(`已保存技能：${skill.name}`));
+  } else if (sub === 'update') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：spa skills update <name> [--description <描述>] [--body <正文>]');
+    const patch = {};
+    if (typeof flags.description === 'string') patch.description = flags.description;
+    if (typeof flags.body === 'string') patch.body = flags.body;
+    if (typeof flags.version === 'string') patch.version = flags.version;
+    if (typeof flags.tags === 'string') patch.tags = flags.tags.split(',').map((t) => t.trim()).filter(Boolean);
+    if (typeof flags.risk === 'string') patch.risk = flags.risk;
+    if (typeof flags.when === 'string') patch.whenToUse = flags.when;
+    const skill = skills.update(name, patch);
+    out(green(`已更新技能：${skill.name}`));
+  } else if (sub === 'remove' || sub === 'delete') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：spa skills remove <name>');
+    const ok = skills.remove(name);
+    out(ok ? green(`已删除技能：${name}`) : yellow(`技能不存在：${name}`));
+  } else if (sub === 'import') {
+    if (!rest.length) throw new Error('用法：spa skills import <文件或目录...> [--overwrite]');
+    let count = 0;
+    for (const source of rest) {
+      const result = skills.importFrom(source, { overwrite: flagBool(flags.overwrite) });
+      count += Array.isArray(result) ? result.length : 1;
+    }
+    out(green(`已导入 ${count} 个技能`));
+  } else if (sub === 'record') {
+    const name = rest[0];
+    if (!name) throw new Error('用法：spa skills record <name> --ok|--fail');
+    if (!flagBool(flags.ok) && !flagBool(flags.fail)) throw new Error('需要 --ok 或 --fail');
+    const usage = skills.recordOutcome(name, flagBool(flags.ok));
+    if (!usage) throw new Error(`技能不存在：${name}`);
+    out(JSON.stringify(usage));
+  } else {
+    throw new Error(`未知 skills 子命令：${sub}（可用：list/show/get/load/create/update/remove/import/record）`);
+  }
+}
+
+async function cmdTasks(positional, flags) {
+  const sub = positional[0] || 'list';
+  const rest = positional.slice(1);
+  const runtime = await openRuntime({ home: flags.home, connectMcp: false });
+  try {
+    const { memory, registry, skills, config } = runtime;
+    if (sub === 'list') {
+      const limit = Number(flags.limit) > 0 ? Number(flags.limit) : 20;
+      const tasks = memory.listTasks({ limit, ...(typeof flags.status === 'string' ? { status: flags.status } : {}) });
+      if (flagBool(flags.json)) { out(JSON.stringify({ tasks }, null, 2)); return; }
+      if (!tasks.length) { out(dim('（还没有任务记录）')); return; }
+      for (const t of tasks) out(`- ${cyan(t.id)} ${dim(`[${t.status}]`)} steps=${t.steps} ${truncate(t.goal, 100)}`);
+    } else if (sub === 'show' || sub === 'get') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa task show <id>');
+      const task = memory.getTask(id);
+      if (!task) throw new Error(`任务不存在：${id}`);
+      if (flagBool(flags.json)) { out(JSON.stringify(task, null, 2)); return; }
+      out(bold(`任务 ${task.id}  [${task.status}]`));
+      out(`目标：${task.goal}`);
+      out(dim(`会话 ${task.sessionId} · steps=${task.steps} · lastVerifiedStep=${task.lastVerifiedStep} · 创建 ${task.createdAt}`));
+      if (task.answer) out(`回答：${truncate(task.answer, 400)}`);
+      if (task.error) out(red(`错误：${task.error}`));
+      const ev = Array.isArray(task.evidence) ? task.evidence : [];
+      if (ev.length) {
+        out('');
+        out(bold('证据：'));
+        for (const e of ev.slice(-10)) out(`  · #${e.step} ${e.tool} ${e.ok ? (e.verified === false ? '未验证' : '成功') : '失败'} ${truncate(e.summary, 100)}`);
+      }
+    } else if (sub === 'resume') {
+      const id = rest[0];
+      if (!id) throw new Error('用法：spa task resume <id> [--provider <name>] [--yes]');
+      const task = memory.getTask(id);
+      if (!task) throw new Error(`任务不存在：${id}`);
+      const providerName = typeof flags.provider === 'string' && flags.provider ? flags.provider : config.provider;
+      const provider = runtime.getProvider(providerName);
+      const autoApprove = flagBool(flags.yes) || flagBool(flags.y);
+      const printer = makeToolEventPrinter({ jsonMode: flagBool(flags.json) });
+      const agent = new Agent({
+        memory,
+        provider,
+        registry,
+        skills,
+        config,
+        workspace: config.agent.workspace,
+        onApproval: async () => autoApprove,
+        logger: { debug() {} },
+      });
+      const result = await agent.resumeTask(id, {
+        onEvent: printer.onEvent,
+        onApproval: async () => autoApprove,
+      });
+      printer.ensureNewline?.();
+      if (flagBool(flags.json)) out(JSON.stringify({ answer: result.answer, taskId: result.taskId, verification: result.verification }));
+      else out(`\n${result.answer}`);
+    } else {
+      throw new Error(`未知 task 子命令：${sub}（可用：list/show/resume）`);
+    }
+  } finally {
+    await runtime.close();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
@@ -1184,6 +1362,14 @@ async function main() {
       break;
     case 'tools':
       await cmdTools(flags);
+      break;
+    case 'skills':
+    case 'skill':
+      await cmdSkills(positional, flags);
+      break;
+    case 'task':
+    case 'tasks':
+      await cmdTasks(positional, flags);
       break;
     case 'ingest':
       await cmdIngest(positional, flags);

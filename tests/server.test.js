@@ -347,7 +347,10 @@ test('server: read-only tools run without approval; denied writes never touch di
   assert.equal(denied.ok, false);
   assert.match(JSON.stringify(denied), /denied|拒绝/i);
   assert.equal(fs.existsSync(path.join(workspace, 'note.txt')), false);
-  assert.equal(denyEvents.some((e) => e.type === 'done'), true);
+  assert.equal(denyEvents.some((e) => e.type === 'done'), false);
+  const denyError = denyEvents.find((e) => e.type === 'error');
+  assert.ok(denyError);
+  assert.equal(denyError.code, 'TASK_UNVERIFIED');
 });
 
 test('server: cancel stops an in-flight stream and records the cancellation', async (t) => {

@@ -134,6 +134,7 @@ export async function extractMemories({
   assistantText = '',
   existingProfile = [],
   config = {},
+  propose = false,
 } = {}) {
   const result = { memories: [], profile: [], errors: [] };
   if (typeof complete !== 'function') {
@@ -170,13 +171,16 @@ export async function extractMemories({
         : 'fact';
       const importance = clampImportance(item.importance, 0.5);
       try {
-        const saved = await memory.addMemory({
+        const payload = {
           content,
           kind,
           importance,
           source: 'reflection',
           sessionId,
-        });
+        };
+        const saved = propose && typeof memory.proposeMemory === 'function'
+          ? await memory.proposeMemory({ ...payload, confidence: importance })
+          : await memory.addMemory(payload);
         result.memories.push(saved);
       } catch (err) {
         result.errors.push(`保存记忆失败: ${errMessage(err)}`);

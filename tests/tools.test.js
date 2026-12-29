@@ -63,7 +63,7 @@ test('RISK_LEVELS and registry metadata', async (t) => {
   assert.equal(RISK_LEVELS.PRIVACY, 'privacy');
   const { registry } = await setupWorkspace(t);
   assert.equal(registry.has('fs_read'), true);
-  assert.equal(registry.names().length, 15);
+  assert.equal(registry.names().length, 17);
   assert.equal(registry.get('fs_read').risk, 'read');
   assert.equal(registry.get('shell_exec').risk, 'exec');
   assert.equal(registry.get('clipboard_read').risk, 'privacy');
@@ -71,11 +71,11 @@ test('RISK_LEVELS and registry metadata', async (t) => {
   assert.equal(registry.get('fs_write').source, 'builtin');
 
   const list = registry.list();
-  assert.equal(list.length, 15);
+  assert.equal(list.length, 17);
   assert.ok(list.every((x) => x.risk && x.source && x.description && x.parameters));
   assert.ok(list.every((x) => !('handler' in x)));
   const schemas = registry.schemas();
-  assert.equal(schemas.length, 15);
+  assert.equal(schemas.length, 17);
   assert.ok(schemas.every((x) => !('risk' in x) && !('source' in x)));
 
   // MCP-style tool registration preserves source; collision is non-destructive by default.

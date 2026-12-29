@@ -19,8 +19,10 @@ SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型�
 | --- | --- |
 | **Agentic Loop** | 模型流式输出 → 工具调用 → 观测结果 → 继续推理，最多 `context.maxSteps = 24` 步；超过 `context.maxChars = 48000` 时自动把较早对话压缩为滚动摘要，支持取消运行中任务 |
 | **混合长期记忆** | `hashed` 本地特征向量（384 维，离线；也支持 OpenAI 兼容 `/embeddings`）+ SQLite FTS5 全文检索，融合相关性、重要度、时间衰减（半衰期 30 天）与使用频次检索；相似记忆自动去重与关联 |
-| **自动抽取 + 用户档案** | 每轮结束后由模型提炼值得长期保留的事实/偏好/事件/洞察并更新核心档案（`profile`），可在 Web 面板或 CLI 中查看、新增、删除；默认 `memory.autoExtract = true` |
-| **内置工具 + MCP** | 15 个跨平台内置工具（文件读写/搜索、Shell、HTTP、剪贴板、时间、记忆与档案、文档导入）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **自动抽取 + 记忆治理** | 每轮结束后由模型提炼值得长期保留的事实/偏好/事件/洞察并更新核心档案（`profile`），可在 Web 面板或 CLI 中查看、新增、删除；默认 `memory.autoExtract = true`，抽取的记忆默认进入「待确认」队列（`memory.governance.mode = "proposal"`），可在 Web 或 `spa memory pending/approve/reject` 中批准、拒绝，冲突候选可替换旧记忆；`mode: "auto"` 才直接写入，`"off"` 关闭抽取 |
+| **任务闭环与自我纠错** | 每次运行追踪任务状态（`completed / unverified / failed / stalled`），写操作、Shell 退出码等证据会在收尾前核验；未通过时按 `maxRepairAttempts` 自动带错误反馈重试，仍失败则明确报 `TASK_UNVERIFIED` 而不是假装完成；连续重复工具调用触发停滞检测（`STALLED`）；CLI `spa task list/show/resume` 可查看并恢复任务，运行 SSE 的 `done` 事件携带 `taskId / task / verification` |
+| **内置工具 + MCP** | 17 个跨平台内置工具（文件读写/搜索、Shell、HTTP、剪贴板、时间、记忆与档案、文档导入、技能 `skill_list` / `skill_load`）；零依赖 stdio MCP 客户端，把外部工具挂成 `mcp__<server>__<tool>` |
+| **可执行技能库** | `~/.spa/skills/<name>/SKILL.md` 存放可复用流程（frontmatter + 正文）；Agent 系统提示只列技能名与描述，需要时通过 `skill_load` 按需加载正文，避免一次性塞满上下文；记录每个技能的加载/成功/失败次数；CLI `spa skills list/show/create/update/remove/import/record` 管理 |
 | **本地或远程模型** | 原生 OpenAI 兼容 SSE（Ollama、OpenAI、DeepSeek、OpenRouter、LM Studio、任意兼容端点）与 Anthropic Messages API；支持思考过程、流式工具调用与 token 统计 |
 | **三种入口** | `spa chat` / `spa ask` 命令行；`spa serve` 本地 Web UI（SSE 实时流）；`spa desktop` Electron 无边框悬浮窗（全局热键 + 系统托盘） |
 | **审批与审计** | 工具按 `read / write / exec / privacy / network` 五级分类，默认仅 `read` 自动放行；`clipboard_read` 属于 `privacy`，默认必须经你批准（显式加入 `tools.allow` 才跳过审批）；`tool_call`、对话运行与错误写入本地 SQLite `audit` 表，可通过 `GET /api/audit` 查询 |
@@ -69,7 +71,7 @@ flowchart TB
   end
 
   subgraph Capability["能力层 · ToolRegistry + 审批策略"]
-    Builtin["15 个内置工具 · fs / shell / http / clipboard / memory_*"]
+    Builtin["17 个内置工具 · fs / shell / http / clipboard / memory_* / skill_*"]
     MCP["MCP Bridge · stdio JSON-RPC 2024-11-05"]
   end
 
@@ -278,12 +280,14 @@ SPA 对 `type: "openai-compatible"` 统一调用 `{baseUrl}/chat/completions`（
 
 - `server`: `host`（默认 `127.0.0.1`）、`port`（默认 `8765`）
 - `context`: `maxChars: 48000`、`keepRecentMessages: 10`、`maxSteps: 24`、`maxTokens: 2048`、`temperature: 0.4`、`requestTimeoutMs: 180000`
-- `memory`: `autoExtract: true`、`topK: 6`、`maxInjectChars: 4500`、`dedupeThreshold: 0.92`、`linkThreshold: 0.55`、`halfLifeDays: 30`
+- `memory`: `autoExtract: true`、`governance: { mode: "proposal", conflictThreshold: 0.78, defaultConfidence: 0.6 }`、`topK: 6`、`maxInjectChars: 4500`、`dedupeThreshold: 0.92`、`linkThreshold: 0.55`、`halfLifeDays: 30`
 - `embedding`: `provider: "hashed"`（离线）或 `"openai-compatible"`；`dims: 384`、`baseUrl`、`model`、`apiKey`
 - `tools`: `approval: "ask"`（`ask` / `allow` / `deny`）、`allow: []`、`deny: []`、`timeoutMs: 30000`、`maxOutputChars: 12000`、`allowOutsideWorkspace: false`、`workspace: ""`
 - `mcp.servers`: 见下节
 - `ui`: `hotkey`、`alwaysOnTop`、`hideOnBlur`、`width: 620`、`height: 780`
 - `agent`: `name: "SPA"`、`workspace: ""`（空时默认 `~/.spa/workspace`）
+- `task`: `verification: true`、`reflection: true`、`stallThreshold: 3`、`maxRepairAttempts: 1`、`maxEvidence: 200`
+- `skills`: `dir: ""`（空时默认 `~/.spa/skills`）
 
 ## 三种入口
 
@@ -296,6 +300,12 @@ node src/cli.js ask "总结今天要做的三件事" --json
 echo "我的偏好是回复简洁" | node src/cli.js ask "记住这一点"
 node src/cli.js memory search "偏好"
 node src/cli.js ingest ./notes
+node src/cli.js memory pending          # 查看待确认的记忆提案
+node src/cli.js memory approve <id>     # 批准；可带 --replace <oldId> 替换冲突旧记忆
+node src/cli.js memory reject <id> --reason "不准确"
+node src/cli.js task list               # 查看任务状态（completed/unverified/failed/stalled）
+node src/cli.js task resume <id>        # 从历史任务恢复
+node src/cli.js skills list             # 查看可执行技能；create/show/update/remove/import/record 见 --help
 ```
 
 `--yes` 会自动批准非只读工具；`ask` 在交互式终端中会显示审批提示 `[y/N]`。
@@ -367,7 +377,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；当前 117 项：115 通过、0 失败、2 项仅 POSIX 权限断言在 Windows 跳过
+npm test                        # node --test --test-concurrency=4；当前 139 项：137 通过、0 失败、2 项仅 POSIX 权限断言在 Windows 跳过
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -375,11 +385,11 @@ npm run demo:serve              # 离线 mock 模型常驻演示服务（Ctrl+C 
 node --check src/web/app.js && node --check desktop/main.cjs && node --check desktop/preload.cjs
 ```
 
-测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取。所有测试使用临时目录与本地 mock 服务，**无真实网络、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS 的 Node 24.x 上运行核心测试套件。
+测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入。所有测试使用临时目录与本地 mock 服务，**无真实网络、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS 的 Node 24.x 上运行核心测试套件。
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15**：核心库、HTTP/SSE 服务、CLI、117 项自动化测试（115 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言，但**未在真实 macOS 机器上验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。
@@ -389,7 +399,7 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 ## 已知限制
 
 - `shell_exec` 在审批通过后以当前用户权限直接执行系统命令（Windows PowerShell / Unix `/bin/sh -lc`），**没有容器或沙箱隔离**；请谨慎设置 `tools.approval` 与 `tools.allow`。超时/取消时会终止整个进程树，但命令若在超时前就 fire-and-forget 脱离并留下孤儿进程，SPA 无法追踪（需要 Windows Job Object 等系统级约束）。
-- 提示词注入防护是**分层缓解而非绝对保证**：不可信记忆/摘要已定界转义且系统规则声明其不可信，但较弱的模型仍可能被说服；`autoExtract` 会自动把模型抽取的事实写入长期记忆与档案，没有逐条确认（可设 `memory.autoExtract: false` 关闭）。请保留 `approval: "ask"`、谨慎扩大 `tools.allow`，并定期检查记忆/档案内容。
+- 提示词注入防护是**分层缓解而非绝对保证**：不可信记忆/摘要已定界转义且系统规则声明其不可信，但较弱的模型仍可能被说服；`autoExtract` 默认把抽取的记忆放入「待确认」队列（`memory.governance.mode: "proposal"`），设为 `"auto"` 会跳过逐条确认直接写入，设为 `"off"` 或 `memory.autoExtract: false` 可关闭抽取。档案（`profile`）更新、原始对话与摘要仍会自动保存。请保留 `approval: "ask"`、谨慎扩大 `tools.allow`，并定期检查记忆/档案内容。
 - `http_fetch` 可向 `http(s)` 地址发起请求；模型输出引导的 URL 仍应经过人工判断。`clipboard_read` 在批准后会读取系统剪贴板（可能含密码/令牌），请只在确有需要时批准。
 - MCP 服务器是受信任的本机代码，拥有当前用户权限；只配置来源可靠的服务器。MCP stdout 读取缓冲上限为 4MB，错误摘要会截断并脱敏；未做完整环境变量白名单（服务器默认继承当前进程环境）。
 - 记忆与审计数据以明文 SQLite 存放于本机（POSIX 下目录 `0700`、数据库文件 `0600`），未提供静态加密、多用户认证或审计日志轮转。
@@ -400,10 +410,10 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 
 ## 路线图摘要
 
-v0.1.0 已完成 Agentic Loop、混合记忆 + 自动抽取 + 档案、15 个内置工具与 MCP、三种入口、审批与审计，并在首次发布前完成独立安全审计与加固（14 条发现：4 Medium / 8 Low / 2 Info；除 W13-13 记录为已知限制外均已修复或有针对性地加固，详见 [安全复核](docs/SECURITY_REVIEW.md)）。下一阶段按研究文档 [S1–S22](docs/research/super-agent-ideas.md) 推进，**以下均为未实现项**：
+v0.1.0 已完成 Agentic Loop、混合记忆 + 自动抽取 + 档案、15 个内置工具与 MCP、三种入口、审批与审计，并在首次发布前完成独立安全审计与加固（14 条发现：4 Medium / 8 Low / 2 Info；除 W13-13 记录为已知限制外均已修复或有针对性地加固，详见 [安全复核](docs/SECURITY_REVIEW.md)）。在此之后的增量（本次提交）已实现：**任务核验与自动修复闭环（S17 的一部分：写操作/命令退出码核验、带错误反馈重试、`TASK_UNVERIFIED`）**、**工具重复调用停滞检测（S8 的一部分：`STALLED` + 写回任务状态）**、**记忆治理（S14 的一部分：提案 / 批准 / 拒绝 / 冲突替换，默认 `proposal`）**、**可执行技能库（S16 的 MVP：`SKILL.md`、`skill_list` / `skill_load`、使用统计、CLI 管理，暂不含自动编译与版本演进）**。其余方向仍按研究文档 [S1–S22](docs/research/super-agent-ideas.md) 推进，**以下均为未实现项**：
 
-- **P1**：S9 Core 记忆分块与统计注入 → S14 记忆冲突与时序有效性 → S17 失败反思与自修正 → S18 确定性 Hooks 与命令级 denyRules → S19 并行只读工具调用 → S8 外部 Watchdog / 停滞检测 → S3 Inline & Spill 上下文与链式召回 → S5 后台作业（`job_*`）→ S1 Router/Worker 任务委派 → S22 审计事件规范与 `/api/stats`。
-- **P2**：S10 离线 Dreaming → S16 可执行技能库与自编译 → S4 受控主动执行（默认关闭）→ S2 Thread/Trigger 订阅直通 → S13 记忆关系演化 → S15 四信号检索 → S20 MCP 新规范与 resources/prompts → S21 系统通知与全局暂停热键。
+- **P1**：S9 Core 记忆分块与统计注入 → S18 确定性 Hooks 与命令级 denyRules → S19 并行只读工具调用 → S3 Inline & Spill 上下文与链式召回 → S5 后台作业（`job_*`）→ S1 Router/Worker 任务委派 → S22 审计事件规范与 `/api/stats`。
+- **P2**：S10 离线 Dreaming → S4 受控主动执行（默认关闭）→ S2 Thread/Trigger 订阅直通 → S13 记忆关系演化 → S15 四信号检索 → S20 MCP 新规范与 resources/prompts → S21 系统通知与全局暂停热键。
 
 详见 [docs/ROADMAP.md](docs/ROADMAP.md)。
 

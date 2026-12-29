@@ -5,9 +5,11 @@ import path from 'node:path';
 
 const VALID_ROLES = new Set(['user', 'assistant', 'tool', 'system']);
 const VALID_KINDS = new Set(['fact', 'preference', 'profile', 'event', 'procedure', 'insight', 'document']);
+const VALID_STATUSES = new Set(['active', 'pending', 'rejected']);
 const DEFAULT_HALF_LIFE_DAYS = 30;
 const DEFAULT_DEDUPE_THRESHOLD = 0.92;
 const DEFAULT_LINK_THRESHOLD = 0.55;
+const DEFAULT_CONFLICT_THRESHOLD = 0.78;
 const DEFAULT_DIMS = 384;
 
 function nowIso() {
@@ -176,6 +178,9 @@ export class MemoryStore {
     this.dedupeThreshold = clamp01(mc.dedupeThreshold ?? DEFAULT_DEDUPE_THRESHOLD);
     this.linkThreshold = clamp01(mc.linkThreshold ?? DEFAULT_LINK_THRESHOLD);
     this.halfLifeDays = Math.max(1, Number(mc.halfLifeDays) || DEFAULT_HALF_LIFE_DAYS);
+    const governance = mc.governance && typeof mc.governance === 'object' ? mc.governance : {};
+    this.governanceMode = governance.mode === 'off' ? 'off' : 'proposal';
+    this.conflictThreshold = clamp01(governance.conflictThreshold ?? DEFAULT_CONFLICT_THRESHOLD);
     this.dims = Math.max(8, toInt(this.config.embedding?.dims, DEFAULT_DIMS));
     this.db = null;
     this.ftsMode = null;
@@ -206,6 +211,7 @@ export class MemoryStore {
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA busy_timeout = 5000');
     this._createTables();
+    this._migrateSchema();
     this._initFts();
     this._chmodDatabaseFiles();
     // WAL/SHM may only appear after the first write; re-check once on first use.
@@ -264,7 +270,16 @@ export class MemoryStore {
         updatedAt TEXT NOT NULL,
         lastAccessedAt TEXT,
         accessCount INTEGER NOT NULL DEFAULT 0,
-        supersededBy TEXT
+        supersededBy TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        confidence REAL,
+        scope TEXT NOT NULL DEFAULT 'global',
+        validFrom TEXT,
+        validTo TEXT,
+        conflictWith TEXT,
+        conflictReason TEXT,
+        reviewedAt TEXT,
+        reviewedBy TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_memories_kind ON memories(kind, updatedAt);
       CREATE TABLE IF NOT EXISTS memory_links (
@@ -288,7 +303,43 @@ export class MemoryStore {
         data TEXT,
         createdAt TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS agent_tasks (
+        id TEXT PRIMARY KEY,
+        sessionId TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        goal TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'running',
+        steps INTEGER NOT NULL DEFAULT 0,
+        lastVerifiedStep INTEGER NOT NULL DEFAULT 0,
+        evidence TEXT NOT NULL DEFAULT '[]',
+        reflections TEXT NOT NULL DEFAULT '[]',
+        answer TEXT,
+        error TEXT,
+        resumedFrom TEXT,
+        createdAt TEXT NOT NULL,
+        updatedAt TEXT NOT NULL,
+        finishedAt TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, updatedAt);
     `);
+  }
+
+  /** Additive, idempotent migration for databases created by older versions. */
+  _migrateSchema() {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(memories)').all().map((c) => c.name));
+    const additions = [
+      ['status', "TEXT NOT NULL DEFAULT 'active'"],
+      ['confidence', 'REAL'],
+      ['scope', "TEXT NOT NULL DEFAULT 'global'"],
+      ['validFrom', 'TEXT'],
+      ['validTo', 'TEXT'],
+      ['conflictWith', 'TEXT'],
+      ['conflictReason', 'TEXT'],
+      ['reviewedAt', 'TEXT'],
+      ['reviewedBy', 'TEXT'],
+    ];
+    for (const [name, ddl] of additions) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE memories ADD COLUMN ${name} ${ddl}`);
+    }
   }
 
   _initFts() {
@@ -400,6 +451,36 @@ export class MemoryStore {
       lastAccessedAt: row.lastAccessedAt ?? null,
       accessCount: Number(row.accessCount) || 0,
       supersededBy: row.supersededBy ?? null,
+      status: VALID_STATUSES.has(row.status) ? row.status : 'active',
+      confidence: row.confidence === null || row.confidence === undefined
+        ? clamp01(row.importance)
+        : clamp01(row.confidence),
+      scope: row.scope || 'global',
+      validFrom: row.validFrom ?? null,
+      validTo: row.validTo ?? null,
+      conflictWith: parseJson(row.conflictWith, []),
+      conflictReason: row.conflictReason ?? null,
+      reviewedAt: row.reviewedAt ?? null,
+      reviewedBy: row.reviewedBy ?? null,
+    };
+  }
+
+  _mapTask(row) {
+    return {
+      id: row.id,
+      sessionId: row.sessionId ?? null,
+      goal: row.goal ?? '',
+      status: row.status ?? 'running',
+      steps: Number(row.steps) || 0,
+      lastVerifiedStep: Number(row.lastVerifiedStep) || 0,
+      evidence: parseJson(row.evidence, []),
+      reflections: parseJson(row.reflections, []),
+      answer: row.answer ?? null,
+      error: row.error ?? null,
+      resumedFrom: row.resumedFrom ?? null,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      finishedAt: row.finishedAt ?? null,
     };
   }
 
@@ -528,7 +609,20 @@ export class MemoryStore {
 
   // --- Memories ------------------------------------------------------------
 
-  async addMemory({ content, kind = 'fact', importance = 0.5, source = 'user', tags = [], sessionId = null, dedupe = true } = {}) {
+  async addMemory({
+    content,
+    kind = 'fact',
+    importance = 0.5,
+    source = 'user',
+    tags = [],
+    sessionId = null,
+    dedupe = true,
+    status = 'active',
+    confidence,
+    scope = 'global',
+    validFrom = null,
+    validTo = null,
+  } = {}) {
     this._ensureOpen();
     const text = typeof content === 'string' ? content.trim() : '';
     if (!text) return { id: null, action: 'skipped', memory: null };
@@ -536,14 +630,20 @@ export class MemoryStore {
     const imp = clamp01(importance);
     const src = typeof source === 'string' ? source : 'user';
     const tagList = normalizeTags(tags);
+    const st = VALID_STATUSES.has(status) ? status : 'active';
+    const conf = confidence === undefined || confidence === null ? imp : clamp01(confidence);
+    const sc = typeof scope === 'string' && scope.trim() ? scope.trim().slice(0, 80) : 'global';
+    const from = typeof validFrom === 'string' && validFrom.trim() ? validFrom.trim() : null;
+    const to = typeof validTo === 'string' && validTo.trim() ? validTo.trim() : null;
     const vec = await this._embedOne(text);
     const ts = nowIso();
 
     if (dedupe !== false) {
-      const existing = this.db.prepare('SELECT * FROM memories WHERE supersededBy IS NULL AND kind = ?').all(k);
+      const existing = this.db.prepare('SELECT * FROM memories WHERE supersededBy IS NULL AND kind = ? AND status = ?').all(k, st);
       let best = null;
       let bestSim = -Infinity;
       for (const row of existing) {
+        if (st === 'active' && row.validTo && row.validTo <= ts) continue;
         const ev = parseJson(row.embedding, null);
         if (!Array.isArray(ev) || ev.length !== vec.length) continue;
         const sim = cosine(vec, ev);
@@ -555,10 +655,11 @@ export class MemoryStore {
       if (best) {
         const mergedTags = normalizeTags([...parseJson(best.tags, []), ...tagList]);
         const mergedImportance = Math.max(clamp01(best.importance), imp);
+        const mergedConfidence = Math.max(clamp01(best.confidence ?? best.importance), conf);
         this._tx(() => {
-          this.db.prepare(`UPDATE memories SET importance = ?, tags = ?, accessCount = accessCount + 1,
+          this.db.prepare(`UPDATE memories SET importance = ?, confidence = ?, tags = ?, accessCount = accessCount + 1,
             lastAccessedAt = ?, updatedAt = ? WHERE id = ?`)
-            .run(mergedImportance, JSON.stringify(mergedTags), ts, ts, best.id);
+            .run(mergedImportance, mergedConfidence, JSON.stringify(mergedTags), ts, ts, best.id);
           this._updateFts(best.rowid, best.content, mergedTags);
         });
         return { id: best.id, action: 'merged', memory: this.getMemory(best.id) };
@@ -569,15 +670,17 @@ export class MemoryStore {
     const sid = sessionId && this.getSession(sessionId) ? sessionId : null;
     const rowid = this._tx(() => {
       const info = this.db.prepare(`INSERT INTO memories
-        (id, content, kind, importance, source, tags, sessionId, embedding, createdAt, updatedAt, lastAccessedAt, accessCount, supersededBy)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)`)
-        .run(id, text, k, imp, src, JSON.stringify(tagList), sid, JSON.stringify(vec), ts, ts);
+        (id, content, kind, importance, source, tags, sessionId, embedding, createdAt, updatedAt, lastAccessedAt, accessCount, supersededBy,
+         status, confidence, scope, validFrom, validTo, conflictWith, conflictReason, reviewedAt, reviewedBy)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL)`)
+        .run(id, text, k, imp, src, JSON.stringify(tagList), sid, JSON.stringify(vec), ts, ts,
+          st, conf, sc, from, to);
       const rid = Number(info.lastInsertRowid);
       this._insertFts(rid, text, tagList);
       return rid;
     });
 
-    const candidates = this.db.prepare('SELECT * FROM memories WHERE id != ? AND supersededBy IS NULL').all(id);
+    const candidates = this.db.prepare("SELECT * FROM memories WHERE id != ? AND supersededBy IS NULL AND status = 'active'").all(id);
     const ranked = [];
     for (const row of candidates) {
       const ev = parseJson(row.embedding, null);
@@ -589,6 +692,147 @@ export class MemoryStore {
     for (const c of ranked.slice(0, 3)) this.linkMemories(id, c.id, 'similar', c.sim);
 
     return { id, action: 'added', memory: this.getMemory(id) };
+  }
+
+  /**
+   * Proposal-style write: dedupe against same-status rows, suppress content the user
+   * already rejected, and flag likely conflicts with active memories. New rows stay
+   * pending until the user approves or rejects them.
+   */
+  async proposeMemory({
+    content,
+    kind = 'fact',
+    importance = 0.5,
+    source = 'reflection',
+    tags = [],
+    sessionId = null,
+    confidence,
+    scope = 'global',
+    validFrom = null,
+    validTo = null,
+    conflictWith = null,
+  } = {}) {
+    this._ensureOpen();
+    const text = typeof content === 'string' ? content.trim() : '';
+    if (!text) return { id: null, action: 'skipped', memory: null, conflict: false };
+    const k = VALID_KINDS.has(kind) ? kind : 'fact';
+    const vec = await this._embedOne(text);
+    const ts = nowIso();
+    const rows = this.db.prepare('SELECT * FROM memories WHERE supersededBy IS NULL AND kind = ?').all(k);
+    const similarities = [];
+    for (const row of rows) {
+      const ev = parseJson(row.embedding, null);
+      if (!Array.isArray(ev) || ev.length !== vec.length) continue;
+      const sim = cosine(vec, ev);
+      if (sim >= this.dedupeThreshold) similarities.push({ row, sim });
+    }
+    similarities.sort((a, b) => b.sim - a.sim);
+    for (const { row } of similarities) {
+      if (row.status === 'active' || row.status === 'pending') {
+        // Merge the provenance tags into the existing row and return it untouched otherwise.
+        const mergedTags = normalizeTags([...parseJson(row.tags, []), ...normalizeTags(tags)]);
+        if (mergedTags.length !== parseJson(row.tags, []).length) {
+          this._tx(() => {
+            this.db.prepare('UPDATE memories SET tags = ?, updatedAt = ? WHERE id = ?').run(JSON.stringify(mergedTags), ts, row.id);
+            this._updateFts(row.rowid, row.content, mergedTags);
+          });
+        }
+        return {
+          id: row.id,
+          action: row.status === 'pending' ? 'duplicate' : 'duplicate',
+          duplicate: true,
+          memory: this.getMemory(row.id),
+          conflict: row.status === 'pending' ? (parseJson(row.conflictWith, []).length > 0) : false,
+        };
+      }
+      if (row.status === 'rejected') {
+        return { id: null, action: 'suppressed', reason: 'previously_rejected', memory: null, conflict: false };
+      }
+    }
+
+    const conflicts = new Map();
+    if (Array.isArray(conflictWith)) {
+      for (const id of conflictWith) if (typeof id === 'string' && id) conflicts.set(id, 'explicit');
+    } else if (typeof conflictWith === 'string' && conflictWith) {
+      conflicts.set(conflictWith, 'explicit');
+    }
+    for (const row of rows) {
+      if (row.status !== 'active') continue;
+      if (row.validTo && row.validTo <= ts) continue;
+      const ev = parseJson(row.embedding, null);
+      if (!Array.isArray(ev) || ev.length !== vec.length) continue;
+      const sim = cosine(vec, ev);
+      if (sim >= this.conflictThreshold && sim < this.dedupeThreshold) conflicts.set(row.id, `similarity=${sim.toFixed(2)}`);
+    }
+    const conflictIds = [...conflicts.keys()];
+    const conflictReason = conflictIds.length
+      ? `可能与 ${conflictIds.length} 条既有记忆重复或冲突，请确认哪条仍有效`
+      : null;
+    const result = await this.addMemory({
+      content: text,
+      kind: k,
+      importance,
+      source,
+      tags,
+      sessionId,
+      dedupe: false,
+      status: 'pending',
+      confidence,
+      scope,
+      validFrom,
+      validTo,
+    });
+    if (result.id) {
+      this._tx(() => {
+        this.db.prepare('UPDATE memories SET conflictWith = ?, conflictReason = ? WHERE id = ?')
+          .run(JSON.stringify(conflictIds), conflictReason, result.id);
+      });
+      this.audit({
+        sessionId,
+        type: 'memory_proposed',
+        data: { id: result.id, kind: k, source, conflicts: conflictIds },
+      });
+    }
+    return { ...result, action: 'proposed', conflict: conflictIds.length > 0, memory: this.getMemory(result.id) };
+  }
+
+  /** Approve a pending memory; optional replaceIds supersede old conflicting rows. */
+  approveMemory(id, { replaceIds = [], reviewedBy = 'user' } = {}) {
+    this._ensureOpen();
+    const existing = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    let targets = [];
+    if (Array.isArray(replaceIds)) targets = replaceIds;
+    else if (typeof replaceIds === 'string' && replaceIds) targets = [replaceIds];
+    // Auto-supersede is opt-in: only callers that pass replaceIds retire conflicting rows.
+    this._tx(() => {
+      for (const oldId of targets) {
+        if (typeof oldId !== 'string' || oldId === id) continue;
+        const old = this.db.prepare('SELECT id FROM memories WHERE id = ?').get(oldId);
+        if (!old) continue;
+        this.db.prepare('UPDATE memories SET supersededBy = ?, updatedAt = ? WHERE id = ?').run(id, ts, oldId);
+      }
+      this.db.prepare(`UPDATE memories SET status = 'active', reviewedAt = ?, reviewedBy = ?, updatedAt = ? WHERE id = ?`)
+        .run(ts, String(reviewedBy || 'user').slice(0, 80), ts, id);
+      this.audit({ type: 'memory_approved', data: { id, replaced: targets, reviewedBy } });
+    });
+    return this.getMemory(id);
+  }
+
+  /** Reject a pending memory; kept on disk so identical proposals are suppressed. */
+  rejectMemory(id, { reason = '', reviewedBy = 'user' } = {}) {
+    this._ensureOpen();
+    const existing = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
+    if (!existing) return null;
+    const ts = nowIso();
+    const why = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : existing.conflictReason;
+    this._tx(() => {
+      this.db.prepare(`UPDATE memories SET status = 'rejected', conflictReason = ?, reviewedAt = ?, reviewedBy = ?, updatedAt = ? WHERE id = ?`)
+        .run(why ?? null, ts, String(reviewedBy || 'user').slice(0, 80), ts, id);
+      this.audit({ type: 'memory_rejected', data: { id, reason: why ?? null, reviewedBy } });
+    });
+    return this.getMemory(id);
   }
 
   getMemory(id) {
@@ -606,6 +850,14 @@ export class MemoryStore {
     const importance = patch.importance === undefined ? clamp01(existing.importance) : clamp01(patch.importance);
     const kind = patch.kind === undefined || !VALID_KINDS.has(patch.kind) ? existing.kind : patch.kind;
     const tags = patch.tags === undefined ? parseJson(existing.tags, []) : normalizeTags(patch.tags);
+    const confidence = patch.confidence === undefined
+      ? (existing.confidence === null || existing.confidence === undefined ? clamp01(existing.importance) : clamp01(existing.confidence))
+      : clamp01(patch.confidence);
+    const scope = typeof patch.scope === 'string' && patch.scope.trim()
+      ? patch.scope.trim().slice(0, 80)
+      : (existing.scope || 'global');
+    const validFrom = patch.validFrom === undefined ? existing.validFrom : (patch.validFrom || null);
+    const validTo = patch.validTo === undefined ? existing.validTo : (patch.validTo || null);
     const ts = nowIso();
     this._tx(() => {
       if (content !== existing.content) {
@@ -613,12 +865,12 @@ export class MemoryStore {
         // with the injected embedder asynchronously if one is available.
         const lexicalVec = this._embedFallback(content);
         this._updateFts(existing.rowid, content, tags);
-        this.db.prepare(`UPDATE memories SET content = ?, importance = ?, kind = ?, tags = ?, embedding = ?, updatedAt = ? WHERE id = ?`)
-          .run(content, importance, kind, JSON.stringify(tags), JSON.stringify(lexicalVec), ts, id);
+        this.db.prepare(`UPDATE memories SET content = ?, importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?, embedding = ?, updatedAt = ? WHERE id = ?`)
+          .run(content, importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, JSON.stringify(lexicalVec), ts, id);
       } else {
         this._updateFts(existing.rowid, content, tags);
-        this.db.prepare('UPDATE memories SET importance = ?, kind = ?, tags = ?, updatedAt = ? WHERE id = ?')
-          .run(importance, kind, JSON.stringify(tags), ts, id);
+        this.db.prepare('UPDATE memories SET importance = ?, kind = ?, tags = ?, confidence = ?, scope = ?, validFrom = ?, validTo = ?, updatedAt = ? WHERE id = ?')
+          .run(importance, kind, JSON.stringify(tags), confidence, scope, validFrom, validTo, ts, id);
       }
     });
     if (content !== existing.content && this.embedder) {
@@ -647,10 +899,22 @@ export class MemoryStore {
     return true;
   }
 
-  _selectMemoryRows({ kind = null, includeSuperseded = false } = {}) {
+  _selectMemoryRows({ kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
     const clauses = [];
     const params = [];
     if (!includeSuperseded) clauses.push('supersededBy IS NULL');
+    if (status && status !== 'all') {
+      clauses.push('status = ?');
+      params.push(VALID_STATUSES.has(status) ? status : 'active');
+    }
+    if (!includeExpired) {
+      clauses.push('(validTo IS NULL OR validTo > ?)');
+      params.push(nowIso());
+    }
+    if (scope) {
+      clauses.push('scope = ?');
+      params.push(scope);
+    }
     if (kind) {
       clauses.push('kind = ?');
       params.push(kind);
@@ -659,7 +923,7 @@ export class MemoryStore {
     return this.db.prepare(`SELECT * FROM memories ${where} ORDER BY updatedAt DESC, id ASC`).all(...params);
   }
 
-  listMemories({ limit = 50, offset = 0, kind = null, includeSuperseded = false } = {}) {
+  listMemories({ limit = 50, offset = 0, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
     this._ensureOpen();
     const max = Math.max(0, toInt(limit, 50));
     const skip = Math.max(0, toInt(offset, 0));
@@ -667,6 +931,18 @@ export class MemoryStore {
     const clauses = [];
     const params = [];
     if (!includeSuperseded) clauses.push('supersededBy IS NULL');
+    if (status && status !== 'all') {
+      clauses.push('status = ?');
+      params.push(VALID_STATUSES.has(status) ? status : 'active');
+    }
+    if (!includeExpired) {
+      clauses.push('(validTo IS NULL OR validTo > ?)');
+      params.push(nowIso());
+    }
+    if (scope) {
+      clauses.push('scope = ?');
+      params.push(scope);
+    }
     if (kind) {
       clauses.push('kind = ?');
       params.push(kind);
@@ -724,11 +1000,11 @@ export class MemoryStore {
     return candidates;
   }
 
-  async searchMemories(query, { k = 6, kind = null, includeSuperseded = false } = {}) {
+  async searchMemories(query, { k = 6, kind = null, includeSuperseded = false, status = 'active', includeExpired = false, scope = null } = {}) {
     this._ensureOpen();
     const limit = Math.max(0, toInt(k, 6));
     if (!limit) return [];
-    const rows = this._selectMemoryRows({ kind, includeSuperseded });
+    const rows = this._selectMemoryRows({ kind, includeSuperseded, status, includeExpired, scope });
     if (!rows.length) return [];
     const q = typeof query === 'string' ? query.trim() : '';
     const qEmb = q ? await this._embedOne(q) : null;
@@ -786,7 +1062,7 @@ export class MemoryStore {
     this._ensureOpen();
     const byKind = {};
     for (const k of VALID_KINDS) byKind[k] = 0;
-    const rows = this.db.prepare('SELECT kind, COUNT(*) AS n FROM memories WHERE supersededBy IS NULL GROUP BY kind').all();
+    const rows = this.db.prepare("SELECT kind, COUNT(*) AS n FROM memories WHERE supersededBy IS NULL AND status = 'active' GROUP BY kind").all();
     let total = 0;
     for (const r of rows) {
       const n = Number(r.n) || 0;
@@ -794,7 +1070,15 @@ export class MemoryStore {
       total += n;
     }
     const profile = this.db.prepare('SELECT COUNT(*) AS n FROM profile').get();
-    return { total, byKind, profileEntries: Number(profile?.n) || 0 };
+    const pending = this.db.prepare("SELECT COUNT(*) AS n FROM memories WHERE supersededBy IS NULL AND status = 'pending'").get();
+    const rejected = this.db.prepare("SELECT COUNT(*) AS n FROM memories WHERE supersededBy IS NULL AND status = 'rejected'").get();
+    return {
+      total,
+      pending: Number(pending?.n) || 0,
+      rejected: Number(rejected?.n) || 0,
+      byKind,
+      profileEntries: Number(profile?.n) || 0,
+    };
   }
 
   linkMemories(fromId, toId, relation = 'similar', weight = 1) {
@@ -895,6 +1179,77 @@ export class MemoryStore {
     return [...text].length > max ? [...text].slice(0, max).join('').trimEnd() : text;
   }
 
+  // --- Agent tasks ---------------------------------------------------------
+
+  createTask({ sessionId = null, goal = '', resumedFrom = null, id = null } = {}) {
+    this._ensureOpen();
+    const taskId = typeof id === 'string' && id.trim() ? id.trim().slice(0, 120) : randomUUID();
+    const sid = sessionId && this.getSession(sessionId) ? sessionId : null;
+    const ts = nowIso();
+    const text = typeof goal === 'string' ? goal.trim().slice(0, 4000) : '';
+    this.db.prepare(`INSERT INTO agent_tasks
+      (id, sessionId, goal, status, steps, lastVerifiedStep, evidence, reflections, answer, error, resumedFrom, createdAt, updatedAt, finishedAt)
+      VALUES (?, ?, ?, 'running', 0, 0, '[]', '[]', NULL, NULL, ?, ?, ?, NULL)`)
+      .run(taskId, sid, text, resumedFrom ?? null, ts, ts);
+    return this.getTask(taskId);
+  }
+
+  getTask(id) {
+    this._ensureOpen();
+    const row = this.db.prepare('SELECT * FROM agent_tasks WHERE id = ?').get(id);
+    return row ? this._mapTask(row) : null;
+  }
+
+  listTasks({ limit = 50, sessionId = null, status = null } = {}) {
+    this._ensureOpen();
+    const max = Math.max(0, toInt(limit, 50));
+    if (!max) return [];
+    const clauses = [];
+    const params = [];
+    if (sessionId) {
+      clauses.push('sessionId = ?');
+      params.push(sessionId);
+    }
+    if (status) {
+      clauses.push('status = ?');
+      params.push(status);
+    }
+    const where = clauses.length ? 'WHERE ' + clauses.join(' AND ') : '';
+    return this.db.prepare(`SELECT * FROM agent_tasks ${where} ORDER BY updatedAt DESC, id ASC LIMIT ?`)
+      .all(...params, max)
+      .map((row) => this._mapTask(row));
+  }
+
+  updateTask(id, patch = {}) {
+    this._ensureOpen();
+    const existing = this.db.prepare('SELECT * FROM agent_tasks WHERE id = ?').get(id);
+    if (!existing) return null;
+    const current = this._mapTask(existing);
+    const status = typeof patch.status === 'string' && patch.status.trim() ? patch.status.trim().slice(0, 40) : current.status;
+    const steps = patch.steps === undefined ? current.steps : Math.max(0, toInt(patch.steps, current.steps));
+    const lastVerifiedStep = patch.lastVerifiedStep === undefined
+      ? current.lastVerifiedStep
+      : Math.max(0, toInt(patch.lastVerifiedStep, current.lastVerifiedStep));
+    const evidence = patch.evidence === undefined ? current.evidence : (Array.isArray(patch.evidence) ? patch.evidence : current.evidence);
+    const reflections = patch.reflections === undefined ? current.reflections : (Array.isArray(patch.reflections) ? patch.reflections : current.reflections);
+    const answer = patch.answer === undefined ? current.answer : patch.answer;
+    const error = patch.error === undefined ? current.error : patch.error;
+    const resumedFrom = patch.resumedFrom === undefined ? current.resumedFrom : patch.resumedFrom;
+    const finishedAt = patch.finishedAt === undefined ? current.finishedAt : patch.finishedAt;
+    const ts = nowIso();
+    this.db.prepare(`UPDATE agent_tasks SET status = ?, steps = ?, lastVerifiedStep = ?, evidence = ?, reflections = ?,
+      answer = ?, error = ?, resumedFrom = ?, updatedAt = ?, finishedAt = ? WHERE id = ?`)
+      .run(status, steps, lastVerifiedStep, safeJson(evidence), safeJson(reflections), answer ?? null, error ?? null,
+        resumedFrom ?? null, ts, finishedAt ?? null, id);
+    return this.getTask(id);
+  }
+
+  finishTask(id, patch = {}) {
+    this._ensureOpen();
+    const status = typeof patch.status === 'string' && patch.status.trim() ? patch.status.trim() : 'completed';
+    return this.updateTask(id, { ...patch, status, finishedAt: patch.finishedAt ?? nowIso() });
+  }
+
   // --- Audit / export ------------------------------------------------------
 
   audit(entry = {}) {
@@ -938,6 +1293,7 @@ export class MemoryStore {
           weight: Number(r.weight),
           createdAt: r.createdAt,
         })),
+      tasks: this.db.prepare('SELECT * FROM agent_tasks ORDER BY createdAt ASC, id ASC').all().map((r) => this._mapTask(r)),
     };
   }
 

@@ -510,6 +510,32 @@ input[type="range"] { width: 100%; accent-color: var(--teal); margin: 10px 0 8px
 .mini-danger { margin-left: auto; color: var(--text-faint); padding: 4px 7px; border-radius: 6px; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
 .mini-danger:hover { color: var(--danger); background: var(--danger-soft); }
 .mini-danger .icon { width: 13px; height: 13px; }
+
+/* Pending memory review */
+.pending-memory-section { margin-bottom: 4px; }
+.pending-memory-section .section-head.compact { margin-top: 20px; }
+.pending-memory-list { display: flex; flex-direction: column; gap: 8px; }
+.pending-memory-item { border-left: 2px solid var(--amber); }
+.pending-memory-item:hover { border-left-color: var(--amber); }
+.pending-memory-content { margin: 8px 0 9px; font-size: 12.5px; color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
+.pending-memory-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 9px; font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
+.pending-memory-meta .pending-meta-item { padding: 1px 7px; border-radius: 5px; background: rgba(255,255,255,.04); }
+.pending-conflict {
+  display: flex; align-items: flex-start; flex-wrap: wrap; gap: 7px;
+  margin: 0 0 10px; padding: 8px 10px; border-radius: 8px;
+  border: 1px solid var(--amber-border); background: var(--amber-soft);
+  color: var(--amber); font-size: 11.5px; overflow-wrap: anywhere;
+}
+.pending-conflict > .icon { width: 14px; height: 14px; margin-top: 2px; }
+.pending-conflict code { padding: 1px 5px; border-radius: 4px; background: rgba(4, 7, 11, 0.45); color: var(--amber); font: 11px var(--mono); }
+.pending-conflict-reason { flex-basis: 100%; color: var(--text-soft); font-size: 11px; }
+.pending-memory-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.pending-memory-actions .primary-btn { padding: 6px 14px; font-size: 12px; }
+.pending-memory-actions .mini-danger { margin-left: 0; padding: 5px 12px; font-size: 12px; border: 1px solid var(--border); }
+.pending-memory-actions .mini-danger:hover { border-color: var(--danger-border); }
+.pending-memory-actions button:disabled { opacity: .45; cursor: not-allowed; transform: none; filter: none; box-shadow: none; }
+.pending-memory-empty { margin: 0; }
+
 .profile-item { display: flex; align-items: flex-start; gap: 10px; }
 .profile-key { font: 600 12px var(--mono); color: var(--amber); min-width: 100px; max-width: 40%; overflow-wrap: anywhere; }
 .profile-value { flex: 1; font-size: 12.5px; color: var(--text-soft); white-space: pre-wrap; overflow-wrap: anywhere; }

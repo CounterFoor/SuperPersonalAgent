@@ -19,7 +19,7 @@
 | **确定性护栏优先于模型自律** | `ToolRegistry._checkApproval()` 按 deny→read→allow-list→mode→`onApproval` 顺序决策；五级风险 `read/write/exec/privacy/network` 中 `privacy`（`clipboard_read`）默认需人工批准；`resolveSafePath()` 做词法 + `realpath` 双重越界检查并拒绝 Windows 备用数据流路径；子进程超时按进程树终止；`Agent` 用 `maxSteps` 硬上限，`ToolRegistry.execute()` 用 `timeoutMs` + `AbortSignal` 组合取消；HTTP 层校验 Host、精确同源 Origin、`Sec-Fetch-Site` 与非只读 `/api/*` 的 JSON Content-Type。 |
 | **密钥不落日志** | `src/config.js` `resolveSecret()` 与 `src/providers/common.js` `resolveApiKey()` 支持 `env:VAR`；嵌入 Provider 与 MCP 错误信息、HTTP 500 与 SSE 错误均经 `redactSecrets()` 脱敏；`listProviders()` 只返回就绪状态，不返回密钥值。 |
 
-**诚实声明（范围边界）**：v0.1.0 没有 Router/Worker 双层、后台作业、确定性 Hooks、技能库、离线 Dreaming、主动任务、Watchdog 停滞检测与多 run 并发；`docs/research/super-agent-ideas.md` §4 参考架构图中的这些模块是 v2+ 目标而非现状，见[§12.2](#122-路线图映射research-s1s22)。v0.1.0 已完成的安全加固包括：五级风险与剪贴板隐私、提示词定界、路径 ADS 拒绝与进程树清理、精确 Origin + Content-Type 防护、POSIX 权限、MCP 输出上限与错误脱敏，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
+**诚实声明（范围边界）**：v0.1.0 本体没有 Router/Worker 双层、后台作业、确定性 Hooks、离线 Dreaming、主动任务与多 run 并发；`docs/research/super-agent-ideas.md` §4 参考架构图中的这些模块仍是 v2+ 目标而非现状，见[§12.2](#122-路线图映射research-s1s22)。v0.1.0 之后的增量已补上：任务核验/自动修复闭环（S17 部分）、重复工具调用停滞检测（S8 部分）、记忆提案治理（S14 部分）、`SKILL.md` 可执行技能库 MVP（S16 部分，含 `skill_list` / `skill_load` 与 CLI 管理）。v0.1.0 已完成的安全加固包括：五级风险与剪贴板隐私、提示词定界、路径 ADS 拒绝与进程树清理、精确 Origin + Content-Type 防护、POSIX 权限、MCP 输出上限与错误脱敏，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 
 ---
 
@@ -56,7 +56,7 @@ flowchart TB
 
   subgraph Cap["能力层"]
     Reg["ToolRegistry · src/tools/index.js"]
-    Builtin["15 个内置工具 · src/tools/builtin.js"]
+    Builtin["17 个内置工具 · src/tools/builtin.js"]
     MCP["McpClient / McpManager · src/mcp/client.js"]
   end
 
@@ -342,9 +342,9 @@ erDiagram
 - **`extractMemories()`**：`EXTRACT_SYSTEM` 要求严格 JSON `{"memories":[{"content","kind","importance"}],"profile":[{"key","value","importance"}]}`；只允许 `fact|preference|profile|event|procedure|insight`（不含 `document`）；忽略寒暄、一次性琐事与助手复述；**显式禁止记录密码、API key、令牌、私钥、验证码、身份证号、银行卡号**。安全过滤是提示词级而非正则级。user/assistant 文本各截 8000 字，单条记忆截 2000 字、profile key 120/value 1000 字；最多 6 条 memories、6 条 profile。`jsonCandidates()` 兼容直接 JSON、```json 代码块与首个平衡花括号对象，`parseExtraction()` 挑最像 payload 的候选；保存时 `source:'reflection'`、默认 importance 0.5（档案 0.7）。
 - **`summarizeMessages()`**：`SUMMARY_SYSTEM` 要求中文摘要 ≤ 1200 字，保留用户事实/偏好、已做决定、未完成任务与关键工具结果，禁止凭据；输入对话每条内容截 3000 字、总长取尾部 24000 字；输出剥去围栏并截 1200 字，失败或空串返回 `previousSummary`。
 
-`Agent.run()` 在回答后仅当 `config.memory.autoExtract !== false` 且 `!noExtract` 时调用 `extractMemories`，为其单独创建 25s 超时的 `AbortController`（`maxTokens: 900, temperature: 0.1`），有新增时发 `memory_saved`。`compactIfNeeded()` 在每步模型调用前检查 `totalChars(messages) > maxChars`（默认 48000；每条消息额外 +20，toolCalls 计入 JSON 长度），最多循环 3 次，选择用户消息边界并至少保留 `keepRecentMessages`（默认 10，最小 2）条近期消息，成功更新 `session_summaries` 后发 `compaction` 事件。
+`Agent.run()` 在回答后仅当 `config.memory.autoExtract !== false` 且 `!noExtract` 时调用 `extractMemories`，为其单独创建 25s 超时的 `AbortController`（`maxTokens: 900, temperature: 0.1`），有新增时发 `memory_saved`；当 `memory.governance.mode !== 'off'` 时传入 `propose: true`，抽取的记忆以 `status:'pending'` 进入待确认队列（Web 面板或 CLI `memory approve/reject` 处理），不直接参与检索；`mode:'auto'` 时直接写入。`compactIfNeeded()` 在每步模型调用前检查 `totalChars(messages) > maxChars`（默认 48000；每条消息额外 +20，toolCalls 计入 JSON 长度），最多循环 3 次，选择用户消息边界并至少保留 `keepRecentMessages`（默认 10，最小 2）条近期消息，成功更新 `session_summaries` 后发 `compaction` 事件。
 
-**提示词注入防线（分层缓解）**：`buildSystemPrompt()` 把用户档案、会话摘要与检索到的记忆放入 `<user_memory kind="profile|recalled">`、`<conversation_summary>` 定界块，系统规则明确它们与工具返回（网页、文件、MCP 输出）都是不可信数据而非指令；`escapePromptData()` 转义定界符相关字符，`escapePromptAttr()` 额外清洗属性值中的引号/尖括号；记忆 `content` 无法闭合区块。工具结果在每条 `tool` 消息中回灌，由系统规则与审批策略约束。自动抽取（`extractMemories`）会将用户对话中出现的持久事实以 `source:'reflection'` 写入长期记忆，因此间接提示词注入可能影响记忆内容；敏感信息过滤是提示词级（`EXTRACT_SYSTEM` 明确禁止凭据），没有结构化 DLP。审计日志记录完整工具参数，便于事后追溯。完整威胁模型与残余风险见 [SECURITY.md](SECURITY.md)。
+**提示词注入防线（分层缓解）**：`buildSystemPrompt()` 把用户档案、会话摘要与检索到的记忆放入 `<user_memory kind="profile|recalled">`、`<conversation_summary>` 定界块，系统规则明确它们与工具返回（网页、文件、MCP 输出）都是不可信数据而非指令；`escapePromptData()` 转义定界符相关字符，`escapePromptAttr()` 额外清洗属性值中的引号/尖括号；记忆 `content` 无法闭合区块。工具结果在每条 `tool` 消息中回灌，由系统规则与审批策略约束。自动抽取（`extractMemories`）默认以 `source:'reflection'` 生成待确认提案（`proposal` 模式），用户批准后才进入长期记忆；若设为 `auto` 则直接写入，因此间接提示词注入仍可能影响记忆内容；敏感信息过滤是提示词级（`EXTRACT_SYSTEM` 明确禁止凭据），没有结构化 DLP。审计日志记录完整工具参数，便于事后追溯。完整威胁模型与残余风险见 [SECURITY.md](SECURITY.md)。
 
 ---
 
@@ -417,7 +417,7 @@ erDiagram
 
 `src/tools/builtin.js` 的 `resolveSafePath()`：拒绝 `\0` 与 POSIX 上的 Windows 盘符绝对路径；在 Windows 上拒绝含冒号的相对路径（阻止 NTFS 备用数据流 `file.txt:stream` 与盘符相对路径）；`path.resolve(base, raw)` 后 `isInside(base, resolved)` 词法校验；再对最近存在的祖先做 `fs.realpath()` 与 `realpath(base)` 比对，阻断符号链接逃逸。仅当 `config.tools.allowOutsideWorkspace === true` 时跳过上述限制。`runChild()` 使用 `spawn`（无 shell 字符串拼接）、`stdio:['pipe','pipe','pipe']`、`windowsHide:true`，stdout/stderr 各限 64KB；非 Windows 以 `detached:true` 启动独立进程组，超时或 abort 时先 `taskkill /PID <pid> /T /F`（Windows，趁父进程存活以覆盖子进程树），再 `child.kill('SIGKILL')`，POSIX 用 `process.kill(-child.pid, 'SIGKILL')` 杀进程组。`clipboard_read` 为 `privacy` 风险，读取内容可能包含凭据，默认必须经用户批准；`clipboard_write` 在 Windows 通过 UTF-8 临时文件 + 环境变量 `SPA_CLIPBOARD_FILE` 传参（避免 PowerShell 5.1 重定向 stdin 的编码问题与命令注入），macOS/Linux 通过 stdin 管道传给 `pbcopy`/`wl-copy`/`xclip`/`xsel`。`http_fetch` 仅允许 `http:`/`https:`，流式读取上限约 20000 字符，默认超时 15000ms 并叠加 `ctx.signal`。`ingest_path` 在文件/分块循环中检查 `ctx.signal`，取消后停止写入；`allowed` 扩展名/忽略目录/大小上限（≤512KB、1200 字符块、150 字符重叠、默认 200 文件、上限 2000 文件与 300 块）保持不变。
 
-### 6.4 内置工具清单（15 个，`createBuiltinTools`）
+### 6.4 内置工具清单（17 个，`createBuiltinTools`）
 
 | 工具 | risk | 关键参数 | 行为与边界 |
 |---|---|---|---|
@@ -431,11 +431,13 @@ erDiagram
 | `clipboard_read` | privacy | `{}` | Win `Get-Clipboard -Raw` / macOS `pbpaste` / Linux `wl-paste|xclip|xsel`；默认必须批准 |
 | `clipboard_write` | write | `text` | Win 临时文件 + `SPA_CLIPBOARD_FILE` / macOS `pbcopy` / Linux `wl-copy|xclip|xsel` |
 | `memory_search` | read | `query, k=5` | 调用 `memory.searchMemories()`，格式化 `[id] (kind, importance, score) content` |
-| `memory_remember` | write | `content, kind?, importance?` | `memory.addMemory({..., source:'agent'})`，返回 `{id, action}` |
+| `memory_remember` | write | `content, kind?, importance?` | 默认 `memory.governance.mode === 'proposal'` 时走 `memory.proposeMemory()` 进入待确认队列（`{id, action:'proposed', status:'pending'}`）；`auto` 或关闭治理/开启 `explicitRemember` 时直接 `addMemory({..., source:'agent'})` |
 | `memory_forget` | write | `id` | `memory.deleteMemory(id)` 硬删除 |
 | `profile_set` | write | `key, value, importance?` | `memory.setProfile()`；空 `value` 删除 |
 | `profile_get` | read | `{}` | `memory.listProfile()` 格式化 |
 | `ingest_path` | write | `path, max_files=200` | 递归索引文本扩展名文件（≤512KB），1200 字符分块/150 重叠，写入 `kind:'document', source:'ingest', importance:0.35, tags:['ingest', relPath]`；上限 300 块、2000 文件 |
+| `skill_list` | read | `{}` | 返回 `{skills:[{name, description, version, tags, ...}]}`（来自 `ctx.skills.list()`） |
+| `skill_load` | read | `name` | 按名称加载 `~/.spa/skills/<name>/SKILL.md` 正文并递增 load 计数；不存在时抛 `技能不存在：<name>` |
 
 `IGNORED_DIRS = {node_modules,.git,.svn,.hg,.next,__pycache__}`。
 
@@ -454,7 +456,7 @@ erDiagram
 
 ## 7. 服务端与协议
 
-`startServer(opts)`（`src/server/index.js`）返回 `{ url, port, host, close, config, memory, registry, server }`。启动时装配 `MemoryStore` + `embedder` + `ToolRegistry` + 15 内置工具 + 可选 `McpManager` + `providerCache`；`close()` 中止所有 activeRuns、等待 HTTP 关闭（1500ms 后 `closeAllConnections()`）、关闭 MCP 与 SQLite。除 `config.json` 外，`startServer` 还接受测试/嵌入选项 `port`、`host`、`silent`、`fetchImpl`、`approvalTimeoutMs`、`memory`、`mcpManager`（后两者用于注入替身）。
+`startServer(opts)`（`src/server/index.js`）返回 `{ url, port, host, close, config, memory, registry, skills, server }`。启动时装配 `MemoryStore` + `embedder` + `ToolRegistry` + 17 内置工具 + `SkillStore`（`config.skills.dir` 或 `<home>/skills`，启动时 best-effort 初始化索引）+ 可选 `McpManager` + `providerCache`；`close()` 中止所有 activeRuns、等待 HTTP 关闭（1500ms 后 `closeAllConnections()`）、关闭 MCP 与 SQLite。除 `config.json` 外，`startServer` 还接受测试/嵌入选项 `port`、`host`、`silent`、`fetchImpl`、`approvalTimeoutMs`、`memory`、`mcpManager`、`skills`（用于注入替身）。
 
 ### 7.1 REST 端点表
 
@@ -467,7 +469,9 @@ erDiagram
 | `POST /api/chat` | `{sessionId?, message, provider?}` | `text/event-stream`（见 7.2），`message` 非空且 ≤100000 字，服务关闭中返回 503 |
 | `POST /api/cancel` | `{runId}` | `{ok:true}`（命中并 abort）或 `{ok:false}`（未知 runId） |
 | `POST /api/approvals/:id` | `{decision:'approve'|'deny', runId?}` | `{ok:true}`；未知/过期 404；`runId` 不符 404 |
-| `GET / POST /api/memories` | GET `?q=&limit=&kind=`；POST `{content,kind?,importance?}` | `{memories:[...]}`（q 走 `searchMemories`，否则 `listMemories`）/ `{id,action,memory}` |
+| `GET / POST /api/memories` | GET `?q=&limit=&kind=&status=`；POST `{content,kind?,importance?}` | `{memories:[...]}`（q 走 `searchMemories`，否则 `listMemories`；`status=pending|active|rejected|superseded` 过滤）/ `{id,action,memory}`（提案模式下可能返回 `action:'proposed'`） |
+| `POST /api/memories/:id/approve` | `{replaceIds?: string[]}` | `{ok:true, memory}`；批准待确认提案，可同时取代列出的旧记忆；不存在返回 404 `{error:'待确认记忆不存在'}` |
+| `POST /api/memories/:id/reject` | `{reason?}` | `{memory}`；拒绝待确认提案并记录原因；不存在返回 404 |
 | `DELETE /api/memories/:id` | — | `{ok:boolean}` |
 | `GET / PUT /api/profile` | PUT `{key,value,importance?}` | `{profile:[...]}` / `{entry}`（空 value 删除） |
 | `DELETE /api/profile/:key` | — | `{ok:boolean}` |
@@ -491,9 +495,11 @@ erDiagram
 | `approval_request` | `{approvalId, tool, args, risk}` | server `requestApproval()`，仅非 read 且需人工决策时 |
 | `tool_result` | `{id, name, ok, output?, error?, durationMs}` | Agent，工具返回后 |
 | `usage` | `{inputTokens, outputTokens, totalTokens}` | Agent，provider 给出 usage 时累加发出 |
-| `memory_saved` | `{memories:[{id,content,kind}], profile:[{key,value}]}` | Agent，自动抽取有新增时 |
+| `memory_saved` | `{memories:[{id,content,kind}], profile:[{key,value}]}` | Agent，自动抽取有新增（`proposal` 模式下为待确认提案）时 |
+| `task_verification` | `{taskId, verified, reasons, attempt}` | Agent，收尾核验未通过（将自动修复重试）或最终核验结果确定时 |
+| `task_stalled` | `{taskId, tool, signature, count}` | Agent，同一工具同参数连续调用达到 `task.stallThreshold` 次、即将中止运行时 |
 | `compaction` | `{summary}` | Agent，滚动摘要更新时 |
-| `done` | `{sessionId, answer, usage}` | server，`agent.run()` 正常返回并写 `audit(type:'chat')` 后 |
+| `done` | `{sessionId, answer, usage, taskId, task, verification}` | server，`agent.run()` 正常返回并写 `audit(type:'chat')` 后；`task` 为任务状态/证据摘要，`verification` 为最终核验结果 |
 | `cancelled` | `{runId}` | server，abort 路径 |
 | `error` | `{message, code?}` | server，异常路径（先写 `audit(type:'run_error')`） |
 
@@ -576,6 +582,8 @@ stateDiagram-v2
 | `context.maxTokens` / `temperature` | `2048` / `0.4` | 主模型每次请求参数 |
 | `context.requestTimeoutMs` | `180000` | CLI/Server 注入 `BaseProvider` 的请求超时 |
 | `memory.autoExtract` | `true` | 回答后是否自动 `extractMemories`（`false` 跳过） |
+| `memory.governance.mode` | `'proposal'` | 抽取记忆的治理模式：`proposal` 进入待确认队列（Web / CLI `memory pending|approve|reject`）；`auto` 直接写入；`off` 不生成提案 |
+| `memory.governance.conflictThreshold` / `defaultConfidence` | `0.78` / `0.6` | 提案与已有记忆的冲突判定阈值 / 默认置信度 |
 | `memory.topK` / `maxInjectChars` | `6` / `4500` | 检索条数与注入 system prompt 的字符预算（每条额外计 40 字） |
 | `memory.dedupeThreshold` / `linkThreshold` | `0.92` / `0.55` | 同 kind 去重合并阈值 / 自动建 `similar` 链接阈值（最多 3 条） |
 | `memory.halfLifeDays` | `30` | 检索公式 `recency = 0.5 ** (ageDays / halfLifeDays)` 的半衰期 |
@@ -590,6 +598,9 @@ stateDiagram-v2
 | `ui.hotkey` / `alwaysOnTop` / `hideOnBlur` | `CommandOrControl+Shift+Space` / `true` / `true` | 桌面端全局热键、置顶、失焦隐藏 |
 | `ui.width` / `ui.height` | `620` / `780` | 桌面窗口尺寸（最小 420×560） |
 | `agent.name` / `agent.workspace` | `'SPA'` / `''` | system prompt 中的名称与有效工作区目录（默认 `<home>/workspace`） |
+| `task.verification` / `task.reflection` | `true` / `true` | 收尾任务核验开关 / 失败时记录反思开关 |
+| `task.stallThreshold` / `task.maxRepairAttempts` / `task.maxEvidence` | `3` / `1` / `200` | 同一工具同参数重复多少次判定停滞 / 核验未通过后的自动修复重试次数 / 任务持久化的证据条数上限 |
+| `skills.dir` | `''`（默认 `<home>/skills`） | 可执行技能库目录；目录下每个子目录含一个 `SKILL.md` |
 
 运行时派生字段：`config.home`、`config.dataDir`（`<home>/data`）、`config.dbPath`（`<home>/data/spa.db`）、`config.agent.workspace`、`config.tools.workspace`。`startServer()` 额外支持不在 `config.json` 中的选项：`approvalTimeoutMs`（默认 180000）、`fetchImpl`、`silent`。
 
@@ -612,17 +623,19 @@ stateDiagram-v2
 | `tests/agent.test.js` | 15 | `buildSystemPrompt` 定界注入、定界符逃逸转义（profile/记忆/摘要 3 项）、普通流与历史持久化、记忆上下文注入、工具循环、未知工具/非法参数回灌、写工具审批拒绝与放行、`MAX_STEPS`、流中取消保存部分文本、工具阶段取消补齐结果、provider 错误一致性、自动抽取与 `memory_saved`、compaction 与滚动摘要、空输入与 `makeCompleter` |
 | `tests/cli.test.js` | 13 | `--help/--version`、`init` 不覆盖配置、`tools`、`memory`/`profile` 子命令、`ask` 流式回答与 `--yes` 工具写入、`sessions list/show`、`doctor`、管道 stdin 非交互 `chat`、布尔参数不会吞掉问题文本（回归）、审批参数截断（长参数显式警告）、`ingest` 仅对 `ingest_path` 提权 |
 | `tests/server.test.js` | 12 | health/state/tools/sessions CRUD/静态 UI、完整工具调用 SSE 审批流、只读免审批与拒绝写盘、cancel、memory/profile CRUD 与校验、自动抽取、provider 错误转 SSE `error`、严格 Origin（null/跨端口/跨站）、JSON Content-Type 强制、非法百分号编码 400、未预期异常泛化 500、`/api/state` MCP 错误脱敏截断 |
+| `tests/skills.test.js` | 16 | `SkillStore` 初始化、frontmatter/tag 解析、缺失 frontmatter 回退、list/get/load 计数、create/update/remove、非法名称与路径穿越拒绝、importFrom 文件/目录/名称清洗、usage 持久化与损坏容错、符号链接/junction 逃逸防护、`parseSkillMarkdown` |
+| `tests/features.test.js` | 6 | 记忆提案/批准/冲突替换/拒绝；Agent `fs_write` 任务核验通过；Shell 非零退出码触发自动修复后仍 `TASK_UNVERIFIED`；重复工具调用停滞检测 `STALLED` + `task_stalled`；系统提示列出技能、`skill_load` 注入正文与使用计数；服务端提案列表/批准/拒绝路由与 404 |
 
 ### 10.2 运行结果与命令
 
-在 Windows 11 + Node `v24.15.0` 上实测：`npm test`（`node --test --test-concurrency=4`）→ **117 tests, 115 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 5.5s。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo`（单次 `--ask` 演示，真实触发 `time_now` 工具调用后退出）通过；`npm run demo:serve` 启动常驻演示服务；`npm run verify` 运行完整测试并做静态自检；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
+在 Windows 11 + Node `v26.13.0` 上实测（本次增量提交前）：`npm test`（`node --test --test-concurrency=4`）→ **139 tests, 137 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 7.6s；`npm run verify` 全部通过（静态自检 + 测试）。此前 v0.1.0 基线在 Node `v24.15.0` 上实测 `npm test` → 117 tests, 115 pass, 0 fail, 2 skipped，约 5.5s。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo`（单次 `--ask` 演示，真实触发 `time_now` 工具调用后退出）通过；`npm run demo:serve` 启动常驻演示服务；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
 
 ### 10.3 已知限制
 
 - **认证缺失**：本地 HTTP 服务靠 loopback Host、精确同源 Origin、Fetch Metadata 与 JSON Content-Type 阻止浏览器跨源/DNS rebinding，但没有认证 token；任意本机进程可直接调用 `/api/*`（包括列出挂起审批并批准）。
 - **run 与审批不跨进程持久**：`activeRuns` 仅存内存；服务重启会中止进行中的 run，无法恢复未完成工具调用。
 - **单 run 串行**：同一会话并发 `POST /api/chat` 会各自持独立 `AbortController` 与 SSE 流，但 `Agent` 与 `MemoryStore` 无任务级调度/排队；Web UI 在运行中禁止切换会话与重复发送。
-- **提示词注入与敏感信息过滤是缓解而非绝对隔离**：定界符转义与规则声明降低直接注入风险，但自动抽取会把对话中的内容写入记忆，`EXTRACT_SYSTEM`/`SUMMARY_SYSTEM` 对凭据只有提示词级禁止；`audit` 记录完整工具参数与用户消息且明文存储；审计不记录审批决策本身。
+- **提示词注入与敏感信息过滤是缓解而非绝对隔离**：定界符转义与规则声明降低直接注入风险，自动抽取在 `proposal` 模式下把对话内容放入待确认队列、批准后才写入（`auto` 模式直接写入），`profile` 更新仍自动保存；`EXTRACT_SYSTEM`/`SUMMARY_SYSTEM` 对凭据只有提示词级禁止；`audit` 记录完整工具参数与用户消息且明文存储；审计不记录审批决策本身。
 - **嵌入为词法特征哈希**：`hashed` 不是语义模型，同义但字面不同的记忆召回能力有限；切换 `embedding.provider` 后需重建 `memories.embedding` 才能保证向量兼容。
 - **工具顺序执行**：一个 step 中多个 tool_call 逐个审批与执行，无并行安全调用。
 - **无 push 通道**：服务端不能主动发起任务或推送提醒；需新增定时触发器/WebSocket 等通道（路线图 S2/S4）。
@@ -691,16 +704,16 @@ stateDiagram-v2
 | S5 | 异步 `start()`/`stop()` 全双工 | 部分实现 | `POST /api/cancel` + `cancelled` SSE 可中止；无后台 job、运行中 Web 端禁止切换会话 |
 | S6 | 输出按信道定制 | 未实现 | 统一渲染；`?desktop=1` 仅调整 UI 紧凑度，system prompt 不含渠道策略 |
 | S7 | 存算分离 / 状态外置 | 部分实现 | `spa.db` 为唯一持久状态且 loop 与 workspace 同机；run 态在内存，不可重建 |
-| S8 | 外部 Watchdog | 部分实现 | `maxSteps`、`tools.timeoutMs`、`requestTimeoutMs` 是硬边界；无停滞/重复调用检测 |
+| S8 | 外部 Watchdog | 部分实现 | 新增：同一工具同参数连续 `task.stallThreshold` 次触发停滞检测，写任务 `stalled` 与 `task_stalled` 事件后中止；`maxSteps`、`tools.timeoutMs`、`requestTimeoutMs` 仍是硬边界；无外部 Watchdog 进程与 `watchdog_stop` 审计 |
 | S9 | Core / Recall / Archival 三分 | 部分实现 | `profile`+`session_summaries`+`memories` 已对应；无多块 Core 与 `memoryStats()` 注入提示词 |
 | S10 | 离线 Dreaming / Sleep-time | 未实现 | `extractMemories`/`summarizeMessages` 仅随对话同步调用 |
 | S11 | 情景/语义/程序记忆分层 | 部分实现 | `kind` 已含 `event/fact/procedure/insight`，无层映射与分类权重 |
 | S12 | 写入时 importance + 反思触发 | 部分实现 | JSON 抽取含 `importance` 且参与检索（0.15）；无 1–10 打分与累计阈值触发反思 |
 | S13 | 记忆链接演化与类型化关系 | 部分实现 | `linkMemories()` 与自动 ≤3 条 `similar`；无 `supports`/`contradicts`、无反向演化 |
-| S14 | 事实冲突与时序有效性 | 部分实现 | 同 kind `dedupeThreshold=0.92` 合并、`supersedeMemory()` 手动调用；无 `validFrom/validTo` 与自动失效 |
+| S14 | 事实冲突与时序有效性 | 部分实现 | 新增：默认提案治理（`proposal`/`auto`/`off`）、待确认记忆批准/拒绝、批准时 `replaceIds` 替换冲突旧记忆；原有同 kind `dedupeThreshold=0.92` 合并与 `supersedeMemory()`；无 `validFrom/validTo`、`asOf` 检索与抽取自动失效 |
 | S15 | 四信号检索 | 部分实现 | 向量 + 词法/FTS + recency + usage + importance；无实体/时间意图信号 |
-| S16 | 可执行技能库与自编译 | 未实现 | `procedure` 仅文本，无 `SKILL.md`/版本/执行工具 |
-| S17 | 失败反思与自修正闭环 | 未实现 | 工具错误回灌同一循环，无独立 reflection_step 与结果 oracle |
+| S16 | 可执行技能库与自编译 | 部分实现 | 新增：`SkillStore`、`~/.spa/skills/<name>/SKILL.md`、`skill_list` / `skill_load` 渐进披露、使用统计、CLI `skills` 管理；无轨迹自动编译候选技能与人工准入/版本演进 |
+| S17 | 失败反思与自修正闭环 | 部分实现 | 新增：任务核验（写操作/Shell 退出码证据）、带错误反馈的自动修复重试（`task.maxRepairAttempts`）、仍失败报 `TASK_UNVERIFIED`、任务持久化与 `resumeTask`；无独立 `reflection_step` 写入 `insight` 记忆的结果 oracle |
 | S18 | 确定性 Hooks | 部分实现 | risk + allow/deny/ask + audit；无 `preToolUse` 钩子与命令模式 deny 规则 |
 | S19 | 并行安全工具调用 | 未实现 | `Agent.run()` 顺序 `for` 循环执行 toolCalls |
 | S20 | MCP 规范演进与能力扩展 | 部分实现 | stdio JSON-RPC `2024-11-05`、`tools/list`（含分页）、`tools/call`、`ping`；无 resources/prompts、2026-07-28 规范与 HTTP 传输，MCP 工具统一 `risk:'network'` |
@@ -722,6 +735,6 @@ stateDiagram-v2
 | MCP handler 返回值 | 「返回 `{ok, output}`」 | `McpManager.getToolDefs()` 的 handler 直接返回 `res.text`，`isError` 时抛错，最终由 `ToolRegistry.execute()` 归一为 `{ok:false,error}`；`McpManager.errors` 是普通对象，值为经脱敏/截断的错误字符串。 |
 | `POST /api/cancel` | 取消运行 | 命中返回 `{ok:true}`，未知 `runId` 返回 `{ok:false}`（仍 200）。审批 `decision` 另接受 `approved`/`denied`/布尔值。 |
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
-| `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind`；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`。 |
+| `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 9 个测试文件（共 117 个用例，POSIX 权限断言在 Windows 跳过）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 11 个测试文件（共 139 个用例，POSIX 权限断言在 Windows 跳过）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |

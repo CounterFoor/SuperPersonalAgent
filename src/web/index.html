@@ -209,6 +209,16 @@
             </div>
             <div id="memory-stats" class="stat-grid"></div>
 
+            <section id="pending-memory-section" class="pending-memory-section" aria-labelledby="pending-memory-heading">
+              <div class="section-head compact">
+                <div>
+                  <h3 id="pending-memory-heading">待确认记忆 <span id="pending-memory-count" class="count-pill">0</span></h3>
+                  <p>由反思、代理或采集生成，确认后才会进入长期记忆。</p>
+                </div>
+              </div>
+              <div id="pending-memory-list" class="pending-memory-list" role="list"></div>
+            </section>
+
             <div class="card memory-add-card">
               <div class="card-head"><svg class="icon"><use href="#i-plus"></use></svg><h3>写一条记忆</h3></div>
               <form id="memory-add-form">

@@ -56,7 +56,20 @@ export function defaultConfig() {
       dedupeThreshold: 0.92,
       linkThreshold: 0.55,
       halfLifeDays: 30,
+      governance: {
+        mode: 'proposal',
+        conflictThreshold: 0.78,
+        defaultConfidence: 0.6,
+      },
     },
+    task: {
+      verification: true,
+      reflection: true,
+      stallThreshold: 3,
+      maxRepairAttempts: 1,
+      maxEvidence: 200,
+    },
+    skills: { dir: '' },
     embedding: { provider: 'hashed', dims: 384, model: '', baseUrl: '', apiKey: '' },
     tools: {
       approval: 'ask',
@@ -160,7 +173,7 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   const config = deepMerge(defaultConfig(), fileConfig);
 
   // Light shape validation — helpful errors instead of cryptic crashes later.
-  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server']) {
+  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills']) {
     if (!isPlainObject(config[key])) throw new ConfigError(`配置项 "${key}" 必须是对象`);
   }
   if (!isPlainObject(config.mcp.servers)) throw new ConfigError('配置项 "mcp.servers" 必须是对象');
@@ -176,6 +189,7 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   workspace = path.resolve(root, workspace);
   config.agent.workspace = workspace;
   config.tools.workspace = workspace;
+  config.skills.dir = path.resolve(root, config.skills.dir || 'skills');
 
   return config;
 }

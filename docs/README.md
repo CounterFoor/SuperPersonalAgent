@@ -11,7 +11,7 @@
 | [FAQ.md](FAQ.md) | 实际使用问题：模型配置、记忆机制、审批、MCP、桌面热键、故障排查、数据备份、测试与已知限制 |
 | [DEMO.md](DEMO.md) | 不配置模型/Key 的离线演示：mock 模型如何驱动一次包含工具调用、审批与 SQLite 会话持久化的对话 |
 | [UI_SMOKE.md](UI_SMOKE.md) | 真实 Electron 窗口冒烟测试：运行方式、覆盖的交互、产物截图与限制 |
-| [ROADMAP.md](ROADMAP.md) | 已完成状态与 S1–S22：主动调度、语音、加密、同步、多 Agent、技能、移动端等方向与优先级 |
+| [ROADMAP.md](ROADMAP.md) | 已完成状态、本次增量（任务核验/停滞检测/记忆治理/技能库 MVP）与 S1–S22 未实现方向与优先级 |
 | [research/super-agent-ideas.md](research/super-agent-ideas.md) | 先进 Agent 理念调研（MemGPT/Letta、Generative Agents、A-MEM、Mem0、Graphiti、CoALA、ReAct、Reflexion、Voyager 等）及其在 SPA 中的落地映射与未采纳项 |
 
 ## 界面截图
@@ -28,7 +28,7 @@
 - 文件工具限制在工作区（含 realpath 检查与 Windows ADS 拒绝）；`shell_exec` 在批准后以当前用户权限运行。
 - 数据在 `~/.spa/`（或 `SPA_HOME`）明文 SQLite；POSIX 下目录 0700、文件 0600；没有静态加密，不要把数据目录提交到版本库。
 - 本地 HTTP 服务仅用于本机，默认回环绑定；有精确 Origin / Fetch Metadata / JSON Content-Type 校验，但**没有认证 token**。
-- 自动记忆抽取默认开启且不经过审批（已做提示词定界与转义缓解）；可在 `config.json` 设置 `"memory": {"autoExtract": false}` 关闭。
+- 自动记忆抽取默认开启，抽取的记忆默认进入待确认队列（`memory.governance.mode: "proposal"`），批准/拒绝后再入库或丢弃；`"auto"` 直接写入，`"off"` 或 `memory.autoExtract: false` 关闭抽取；`profile` 更新与摘要仍自动保存。
 - 完整列表与残余风险见 [SECURITY.md](SECURITY.md) 和 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 
 ## 资产
@@ -38,7 +38,7 @@
 ## 贡献与验证
 
 ```powershell
-npm test          # 9 个测试文件，117 个用例（Windows 上 2 个 POSIX-only 用例跳过）
+npm test          # 11 个测试文件，139 个用例（Windows 上 2 个 POSIX-only 用例跳过）
 npm run verify    # 完整测试 + 静态自检（文件、脚本、CLI、语法、路由、链接、截图、泄漏扫描）
 npm run demo      # 离线单次演示（mock 模型 + time_now）
 npm run test:ui   # 真实 Electron 端到端冒烟（需图形会话）
