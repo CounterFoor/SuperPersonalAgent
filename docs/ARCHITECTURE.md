@@ -685,6 +685,7 @@ stateDiagram-v2
 | `tests/p1_remote.test.js` | 以最新实测为准 | E2EE 协议（P-256 ECDH/ECDSA、HKDF、AES-256-GCM 帧、序号防重放、握手/错误码）、邀请解析、设备授权、网关 RPC、直连 Host/Origin 校验、中转只转发 |
 | `tests/p1_mobile.test.js` | 以最新实测为准 | `/m/` 静态 PWA 与 `src/mobile/` 模块（协议/应用逻辑） |
 | `tests/p1_mobile_app.test.js` | 以最新实测为准 | `mobile/` uni-app 应用相关断言 |
+| `tests/message-queue.test.js` | 5 | Web/移动端消息队列（按会话/标签 FIFO、去空白、移除、移动与清空）以及两端「生成中排队 + 结束后自动 flush」的接线断言（`src/web/app.js`、`src/mobile/app.js`、`message-queue.js` 与 `#composer-queue`） |
 | `tests/p1_relay.test.js` | 以最新实测为准 | `src/relay/server.js` 中转：房间/角色配对、只转发密文、限速、TLS 要求、`/m` 静态 |
 | `tests/server.test.js` | 12 | health/state/tools/sessions CRUD/静态 UI、完整工具调用 SSE 审批流、只读免审批与拒绝写盘、cancel、memory/profile CRUD 与校验、自动抽取、provider 错误转 SSE `error`、严格 Origin（null/跨端口/跨站）、JSON Content-Type 强制、非法百分号编码 400、未预期异常泛化 500、`/api/state` MCP 错误脱敏截断 |
 | `tests/email.test.js` | 5 | 邮件引擎（注入假 `ImapFlow` 与解析器）：默认配置/密钥解析与掩码、多账户列表归一化与单账户失败隔离、`getMessage`/`search`/`testAccount`/连接缓存与 `closeAll`、`createEmailTools` 定义与只读执行（含脱敏）、默认导出函数绑定 |
@@ -700,7 +701,7 @@ stateDiagram-v2
 
 - **本地认证缺失（历史）**：本地 HTTP 服务靠 loopback Host、精确同源 Origin、Fetch Metadata 与 JSON Content-Type 阻止浏览器跨源/DNS rebinding；P1 起远程访问必须经 E2EE 网关（设备配对 + 邀请校验 + 只转发密文的中转），但本机进程仍可直接调用 loopback `/api/*`，本地接口没有 token 认证。
 - **run 与审批不跨进程持久**：`activeRuns` 仅存内存；服务重启会中止进行中的 run，无法恢复未完成工具调用。
-- **多 run 并发（P1）**：`Agent` 支持同一实例多个活跃 run（`start()` 返回 `runId`），服务端以 `runId` 关联审批与取消，超并发由服务层拒绝（`TOO_MANY_RUNS`）；Web UI 在运行中禁止切换会话与重复发送的旧限制仍由前端维持。
+- **多 run 并发（P1）**：`Agent` 支持同一实例多个活跃 run（`start()` 返回 `runId`），服务端以 `runId` 关联审批与取消，超并发由服务层拒绝（`TOO_MANY_RUNS`）；Web UI 在运行中切换会话会先取消当前运行，运行中继续发送则进入当前会话的消息队列（`src/web/message-queue.js`），当前运行结束后自动发送下一条；移动 PWA 每个标签页同样有独立队列，且新发送前会清掉上一轮 `runId`，迟到的旧运行 `run.finished`/`run.error` 不会误结束新运行。
 - **提示词注入与敏感信息过滤是缓解而非绝对隔离**：定界符转义与规则声明降低直接注入风险，自动抽取在 `proposal` 模式下把对话内容放入待确认队列、批准后才写入（`auto` 模式直接写入）；`EXTRACT_SYSTEM`/`SUMMARY_SYSTEM` 对凭据只有提示词级禁止；P1 起审计记录 `approval_decision` 与 `watchdog_stop` 等事件并支持保留裁剪，但审计参数仍为明文存储。
 - **嵌入为词法特征哈希**：`hashed` 不是语义模型，同义但字面不同的记忆召回能力有限；切换 `embedding.provider` 后需重建 `memories.embedding` 才能保证向量兼容。
 - **工具并行（P1）**：只读且 `parallelSafe` 的工具调用可成批并行（上限 `context.maxParallelToolCalls`，默认 4）；写/exec/审批类仍逐个串行。
@@ -803,6 +804,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 22 个测试文件（共 271 个用例；macOS 实测 269 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 23 个测试文件（共 276 个用例；macOS 实测 274 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

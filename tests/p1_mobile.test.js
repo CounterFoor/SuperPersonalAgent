@@ -113,7 +113,7 @@ function makeInvite(host, overrides = {}) {
 /* ----------------------------------------------------- static file checks */
 
 test('mobile PWA files exist and are non-empty', () => {
-  for (const f of ['index.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'sw.js', 'icon.svg', 'protocol.js']) {
+  for (const f of ['index.html', 'app.js', 'message-queue.js', 'styles.css', 'manifest.webmanifest', 'sw.js', 'icon.svg', 'protocol.js']) {
     const full = path.join(MOBILE, f);
     assert.equal(fs.existsSync(full), true, `${f} must exist`);
     assert.ok(fs.statSync(full).size > 0, `${f} must not be empty`);
@@ -167,7 +167,7 @@ test('index.html contains required views, controls and bottom navigation', () =>
     'invite-input', 'btn-pair', 'btn-pair-forget', 'pair-message', 'device-fingerprint', 'btn-regen-device',
     'home-content', 'btn-home-refresh',
     'run-tabs', 'btn-new-tab', 'sessions-panel', 'sessions-list', 'btn-new-session', 'btn-toggle-sessions',
-    'composer-status', 'chat-messages', 'composer', 'composer-input', 'btn-send', 'btn-stop',
+    'composer-status', 'chat-messages', 'composer-queue', 'composer', 'composer-input', 'btn-send', 'btn-stop',
     'task-form', 'task-input', 'btn-task-create', 'tasks-list', 'task-detail', 'btn-tasks-refresh',
     'memory-search-form', 'memory-search', 'btn-memory-search', 'memory-kind-filter', 'memory-status-filter',
     'memory-add-form', 'memory-content', 'memory-kind', 'memory-importance', 'memory-importance-value',
@@ -239,7 +239,7 @@ test('service worker precaches the app shell and never touches cross-origin or n
   assert.match(sw, /self\.skipWaiting\(\)/);
   assert.match(sw, /self\.clients\.claim\(\)/);
   assert.doesNotMatch(sw, /https?:\/\//i);
-  for (const asset of ['./index.html', './styles.css', './app.js', './protocol.js', './manifest.webmanifest', './icon.svg']) {
+  for (const asset of ['./index.html', './styles.css', './app.js', './message-queue.js', './protocol.js', './manifest.webmanifest', './icon.svg']) {
     assert.ok(sw.includes(`'${asset}'`), `sw shell must include ${asset}`);
   }
 });

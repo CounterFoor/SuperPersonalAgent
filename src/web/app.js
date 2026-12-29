@@ -1,5 +1,7 @@
 /* SPA Web UI — pure native ES2022, no dependencies */
 
+import { createMessageQueue } from './message-queue.js';
+
 const $ = (id) => document.getElementById(id);
 
 const el = {
@@ -43,6 +45,7 @@ const el = {
   btnScrollBottom: $('btn-scroll-bottom'),
   composerInput: $('composer-input'),
   composerHint: $('composer-hint'),
+  composerQueue: $('composer-queue'),
   accessToggle: $('access-toggle'),
   btnStop: $('btn-stop'),
   btnSend: $('btn-send'),
@@ -140,6 +143,8 @@ const state = {
   systemPromptCustom: '',
   systemPromptEffective: '',
 };
+
+const messageQueue = createMessageQueue();
 
 const KIND_LABELS = {
   fact: '事实', preference: '偏好', profile: '档案', event: '事件',
@@ -402,10 +407,11 @@ function setRunStatus(text) {
 function setStreamingUi(active, label = '生成中') {
   state.streaming = active;
   if (!active) state.stopping = false;
-  el.btnSend.disabled = active || !el.composerInput.value.trim();
+  updateSendButton();
   el.btnStop.hidden = !active;
   setRunStatus(active ? label : '');
   updateComposerHint();
+  renderQueue();
 }
 
 /** Access mode ('default' | 'full') of the active session, or of the draft conversation. */
@@ -461,9 +467,74 @@ function updateComposerHint() {
   const provider = state.srv?.provider;
   const model = provider?.model ? ` · ${provider.model}` : '';
   const accessNote = currentSessionAccess() === 'full' ? '完全权限 · ' : '';
-  el.composerHint.textContent = state.streaming
-    ? '正在生成… 可随时点击停止'
-    : `${accessNote}Enter 发送 · Shift+Enter 换行${model}`;
+  const queued = messageQueue.list(queueKey()).length;
+  if (state.streaming) {
+    el.composerHint.textContent = queued
+      ? `正在生成… 已排队 ${queued} 条，结束后自动发送`
+      : '正在生成… 可继续输入，Enter 加入排队，结束后自动发送';
+  } else if (queued) {
+    el.composerHint.textContent = `有 ${queued} 条排队消息，按 Enter 发送 · 可点击 × 移除`;
+  } else {
+    el.composerHint.textContent = `${accessNote}Enter 发送 · Shift+Enter 换行${model}`;
+  }
+}
+
+/* --------------------------------------------------------- message queue */
+
+function queueKey() {
+  return state.activeSessionId || '__new__';
+}
+
+function updateSendButton() {
+  const hasText = Boolean(el.composerInput.value.trim());
+  el.btnSend.disabled = !hasText;
+  const title = state.streaming
+    ? (hasText ? '排队发送：当前生成结束后自动发送' : '发送消息')
+    : '发送消息';
+  el.btnSend.title = title;
+  el.btnSend.setAttribute('aria-label', title);
+}
+
+function renderQueue() {
+  if (!el.composerQueue) return;
+  const items = messageQueue.list(queueKey());
+  el.composerQueue.hidden = items.length === 0;
+  if (!items.length) {
+    el.composerQueue.innerHTML = '';
+    return;
+  }
+  const label = state.streaming ? '排队中' : '待发送';
+  el.composerQueue.innerHTML = `<span class="queue-label">${label} · ${items.length}</span>`
+    + items.map((it) => `<span class="queue-chip" title="${esc(it.text)}">`
+      + `<span class="queue-text">${esc(it.text)}</span>`
+      + `<button type="button" class="queue-remove" data-queue-remove="${esc(it.id)}" title="移除这条排队消息" aria-label="移除排队消息">×</button>`
+      + '</span>').join('');
+}
+
+function enqueueMessage(text) {
+  const item = messageQueue.enqueue(queueKey(), text);
+  if (!item) return null;
+  renderQueue();
+  updateComposerHint();
+  return item;
+}
+
+function flushMessageQueue() {
+  if (state.streaming) return;
+  const next = messageQueue.shift(queueKey());
+  if (!next) return;
+  renderQueue();
+  updateComposerHint();
+  sendMessage(next.text);
+}
+
+/** Bind a draft queue to the real session id the server assigned to the first run. */
+function adoptSession(sessionId) {
+  if (!sessionId) return;
+  const previous = state.activeSessionId;
+  if (!previous) messageQueue.move('__new__', sessionId);
+  state.activeSessionId = sessionId;
+  if (previous !== sessionId) renderQueue();
 }
 
 function updateHeader() {
@@ -576,6 +647,7 @@ function toggleDrawer() {
 
 async function createSession() {
   if (state.streaming) await abortRunForSwitch();
+  messageQueue.clearKey('__new__');
   try {
     const data = await api('/api/sessions', { method: 'POST', body: {} });
     if (!data?.session?.id) throw new Error('服务端未返回新会话');
@@ -617,6 +689,7 @@ async function deleteSession(id) {
   try {
     await api(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
     state.sessions = state.sessions.filter((s) => s.id !== id);
+    messageQueue.clearKey(id);
     if (state.activeSessionId === id) {
       state.activeSessionId = null;
       state.draftAccess = 'default';
@@ -624,6 +697,7 @@ async function deleteSession(id) {
       updateHeader();
       updateComposerHint();
     }
+    renderQueue();
     renderSessions();
     toast('会话已删除', 'ok');
   } catch (err) {
@@ -640,6 +714,7 @@ async function abortRunForSwitch() {
   state.runId = null;
   state.streaming = false;
   state.stopping = false;
+  if (!state.activeSessionId) messageQueue.clearKey('__new__');
   setStreamingUi(false);
   if (runId) {
     api('/api/cancel', { method: 'POST', body: { runId } }).catch(() => {});
@@ -652,6 +727,7 @@ async function loadSession(id, { skipCancel = false } = {}) {
   if (state.activeSessionId === id && el.messages.children.length > 0) { closeDrawer(); setPanel('chat'); return; }
   const token = ++state.loadToken;
   state.activeSessionId = id;
+  renderQueue();
   renderSessions();
   updateHeader();
   closeDrawer();
@@ -664,6 +740,7 @@ async function loadSession(id, { skipCancel = false } = {}) {
     renderHistory(Array.isArray(data?.messages) ? data.messages : []);
     if (data?.session) upsertSession(data.session);
     scrollToBottom(true);
+    if (!state.streaming) flushMessageQueue();
   } catch (err) {
     if (token !== state.loadToken) return;
     el.messages.innerHTML = '';
@@ -967,14 +1044,14 @@ function handleEvent(ev) {
   switch (type) {
     case 'session': {
       if (ev.session?.id) {
-        state.activeSessionId = ev.session.id;
+        adoptSession(ev.session.id);
         upsertSession(ev.session);
       }
       break;
     }
     case 'run_start': {
       if (ev.runId) state.runId = ev.runId;
-      if (ev.sessionId) state.activeSessionId = ev.sessionId;
+      adoptSession(ev.sessionId);
       state.run = newRun();
       const provider = ev.provider?.model || ev.provider?.name || state.srv?.provider?.model;
       setStreamingUi(true, provider ? `生成中 · ${provider}` : '生成中');
@@ -1073,7 +1150,7 @@ function handleEvent(ev) {
       if (state.run.textBubble) state.run.textBubble.classList.remove('is-streaming');
       const usage = usageNode(state.run.usage);
       if (usage) ensureAssistant().appendChild(usage);
-      if (ev.sessionId) state.activeSessionId = ev.sessionId;
+      adoptSession(ev.sessionId);
       finishStream('done');
       refreshSessions();
       break;
@@ -1106,11 +1183,24 @@ function finishStream(reason) {
   if (reason === 'error') el.composerHint.textContent = '可点击错误卡片中的「重试」重新发送';
   else updateComposerHint();
   scrollToBottom();
+  if (reason !== 'error') flushMessageQueue();
 }
 
 async function sendMessage(text, { retry = false } = {}) {
   const message = String(text ?? '').trim();
-  if (!message || state.streaming) return;
+  if (!message) {
+    if (!retry && !state.streaming) flushMessageQueue();
+    return;
+  }
+  if (state.streaming) {
+    if (!retry) {
+      enqueueMessage(message);
+      el.composerInput.value = '';
+      autoSizeInput();
+      updateComposerHint();
+    }
+    return;
+  }
   if (!retry) {
     state.lastUserMessage = message;
     hideWelcome();
@@ -1153,6 +1243,7 @@ async function sendMessage(text, { retry = false } = {}) {
 async function stopRun() {
   if (!state.streaming || state.stopping) return;
   state.stopping = true;
+  const token = state.streamToken;
   setRunStatus('正在停止…');
   const runId = state.runId;
   try {
@@ -1167,13 +1258,18 @@ async function stopRun() {
     toast('停止请求失败：' + err.message, 'error');
   }
   state.stopTimer = setTimeout(() => {
-    if (state.streaming) {
+    if (state.streaming && state.streamToken === token) {
       state.abortController?.abort();
       if (state.run?.textBubble) state.run.textBubble.classList.remove('is-streaming');
       finishStream('cancelled');
       refreshSessions();
     }
   }, 2500);
+  // A queued message may have started a new run while the cancel request was in flight.
+  if (state.streamToken !== token) {
+    clearTimeout(state.stopTimer);
+    state.stopTimer = null;
+  }
 }
 
 async function submitApproval(card, decision) {
@@ -1858,7 +1954,7 @@ function setPanel(name) {
 function autoSizeInput() {
   el.composerInput.style.height = 'auto';
   el.composerInput.style.height = `${Math.min(el.composerInput.scrollHeight, 170)}px`;
-  el.btnSend.disabled = state.streaming || !el.composerInput.value.trim();
+  updateSendButton();
 }
 
 /* --------------------------------------------------------- desktop shell */
@@ -1962,6 +2058,15 @@ function bindEvents() {
   });
   el.btnSend.addEventListener('click', () => sendMessage(el.composerInput.value));
   el.btnStop.addEventListener('click', stopRun);
+  if (el.composerQueue) {
+    el.composerQueue.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-queue-remove]');
+      if (!btn) return;
+      messageQueue.take(btn.dataset.queueRemove);
+      renderQueue();
+      updateComposerHint();
+    });
+  }
   if (el.accessToggle) {
     el.accessToggle.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-access]');

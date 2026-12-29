@@ -33,6 +33,7 @@ SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型�
 | **可执行技能库** | `~/.spa/skills/<name>/SKILL.md` 存放可复用流程（frontmatter + 正文）；Agent 系统提示只列技能名与描述，需要时通过 `skill_load` 按需加载正文，避免一次性塞满上下文；记录每个技能的加载/成功/失败次数；CLI `spa skills list/show/create/update/remove/import/record` 管理 |
 | **本地或远程模型** | 原生 OpenAI 兼容 SSE（Ollama、OpenAI、DeepSeek、OpenRouter、LM Studio、任意兼容端点）与 Anthropic Messages API；支持思考过程、流式工具调用与 token 统计 |
 | **三种入口** | `spa chat` / `spa ask` 命令行；`spa serve` 本地 Web UI（SSE 实时流）；`spa desktop` Electron 无边框悬浮窗（全局热键 + 系统托盘） |
+| **边生成边排队输入** | Web/桌面与移动 PWA 在流式输出期间仍可继续输入并回车：消息进入当前会话/标签的待发送队列（输入框上方显示可移除 chip），当前运行结束或取消后自动发送下一条；运行出错时保留队列，可手动发送或移除 |
 | **审批与审计** | 工具按 `read / write / exec / privacy / network` 五级分类，默认仅 `read` 自动放行；`clipboard_read` 属于 `privacy`，默认必须经你批准（显式加入 `tools.allow` 才跳过审批）；`tool_call`、对话运行与错误写入本地 SQLite `audit` 表，可通过 `GET /api/audit` 查询 |
 | **安全加固** | 长期记忆与摘要作为不可信数据定界转义后注入，降低持久化提示词注入风险；本机 HTTP API 强制精确同源与 JSON Content-Type（防 CSRF）；POSIX 数据目录/数据库权限收紧为 `0700/0600`；错误与 MCP 输出脱敏；细节见 [安全复核](docs/SECURITY_REVIEW.md) |
 
@@ -451,7 +452,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；共 22 个测试文件 271 项（macOS 实测 269 通过、2 项平台专用用例跳过、0 失败）
+npm test                        # node --test --test-concurrency=4；共 23 个测试文件 276 项（macOS 实测 274 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -459,11 +460,11 @@ npm run demo:serve              # 离线 mock 模型常驻演示服务（Ctrl+C 
 node --check src/web/app.js && node --check desktop/main.cjs && node --check desktop/preload.cjs
 ```
 
-测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入、对话权限（`tests/access.test.js`：Default/Full Access 持久化、硬策略优先、Worker 继承、REST/SSE/CLI 切换与审计）。P1 新增测试位于 `tests/p1_tools.test.js`（Hooks / denyRules / 并行 / 后台作业 / profile_patch）、`tests/p1_memory.test.js`（分块、统计、`asOf`、游标、替换、审计过滤、profilePatch）、`tests/p1_agent.test.js`（委派、Watchdog、并行屏障）、`tests/p1_server.test.js`（REST / SSE 新接口与并发 run）、`tests/p1_remote.test.js`（E2EE 协议、网关、直连、中转、配对与脱敏）、`tests/p1_mobile.test.js`（PWA 静态与协议互操作）、`tests/p1_mobile_app.test.js`（uni-app 协议/客户端逻辑）。所有测试使用临时目录与本地 mock 服务/回环连接，**无真实外网、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS（Intel x64 与 Apple Silicon arm64）的 Node 24.x 上运行核心测试套件，并校验 macOS runner 架构与标签一致。
+测试覆盖配置、SQLite 记忆库与中文检索、混合嵌入与记忆抽取、OpenAI/Anthropic 流式与工具调用（本地 mock HTTP 服务）、工具审批与路径边界（含 `privacy` 剪贴板审批、Windows ADS 拒绝、进程树终止、ingest 取消）、MCP stdio 协议与恶意输出上限、Agent Loop 与提示词信任边界、Web API/SSE 的 CSRF/Content-Type/错误泛化回归、CLI 黑盒与端到端记忆抽取，以及任务核验/自动修复/停滞检测、记忆提案审批与冲突处理、技能库与 `skill_load` 注入、对话权限（`tests/access.test.js`：Default/Full Access 持久化、硬策略优先、Worker 继承、REST/SSE/CLI 切换与审计）。P1 新增测试位于 `tests/p1_tools.test.js`（Hooks / denyRules / 并行 / 后台作业 / profile_patch）、`tests/p1_memory.test.js`（分块、统计、`asOf`、游标、替换、审计过滤、profilePatch）、`tests/p1_agent.test.js`（委派、Watchdog、并行屏障）、`tests/p1_server.test.js`（REST / SSE 新接口与并发 run）、`tests/p1_remote.test.js`（E2EE 协议、网关、直连、中转、配对与脱敏）、`tests/p1_mobile.test.js`（PWA 静态与协议互操作）、`tests/p1_mobile_app.test.js`（uni-app 协议/客户端逻辑）、`tests/message-queue.test.js`（Web/移动端生成中排队与自动发送队列，含两端 UI 接线断言）。所有测试使用临时目录与本地 mock 服务/回环连接，**无真实外网、无 API Key**。真实 Electron 界面验证见 [docs/UI_SMOKE.md](docs/UI_SMOKE.md) 与 [docs/DEMO.md](docs/DEMO.md)。CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）在 Ubuntu / Windows / macOS（Intel x64 与 Apple Silicon arm64）的 Node 24.x 上运行核心测试套件，并校验 macOS runner 架构与标签一致。
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1 与远程/移动端的自动化测试已加入：当前共 22 个测试文件 271 项，macOS 实测 269 通过、2 项平台专用用例跳过、0 失败（Windows 未在本次变更后重跑）；H5 构建成功，原生三端与真实公网远程未验证（见上）。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1 与远程/移动端的自动化测试已加入：当前共 23 个测试文件 276 项，macOS 实测 274 通过、2 项平台专用用例跳过、0 失败（Windows 未在本次变更后重跑）；H5 构建成功，原生三端与真实公网远程未验证（见上）。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言，但**未在真实 macOS 机器上验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。

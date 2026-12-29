@@ -9,6 +9,7 @@ import {
   importSigningPrivateJwk, importSigningPublicKey, sha256, utf8Encode, bytesToBase64Url,
   HANDSHAKE_TIMEOUT_MS, MAX_HANDSHAKE_CHARS,
 } from './protocol.js';
+import { createMessageQueue } from './message-queue.js';
 
 const LS_INVITE = 'spa.mobile.invite.v1';
 const LS_DEVICE = 'spa.mobile.device.v1';
@@ -787,6 +788,7 @@ function newTab(partial = {}) {
     awaitingRunId: false,
     usage: null,
     doneSeen: false,
+    queue: createMessageQueue(),
     createdAt: Date.now(),
   };
 }
@@ -807,7 +809,7 @@ function findTabForRun(runId) {
   while (state.awaitingTabs.length) {
     const id = state.awaitingTabs.shift();
     const cand = state.tabs.find((t) => t.id === id);
-    if (cand && !cand.runId) {
+    if (cand && cand.awaitingRunId) {
       cand.runId = runId;
       cand.awaitingRunId = false;
       return cand;
@@ -907,6 +909,7 @@ function applyChatEvent(tab, data) {
       if (p.taskId || p.answer !== undefined || p.verification) {
         tab.messages.push({ kind: 'done', taskId: p.taskId || null, usage: p.usage || tab.usage || null, status: 'done' });
       }
+      flushTabQueue(tab);
       return 'structural';
     case 'error':
       tab.streaming = false;
@@ -919,6 +922,7 @@ function applyChatEvent(tab, data) {
       closeStreamingText(tab);
       tab.runStatus = 'cancelled';
       tab.messages.push({ kind: 'info', text: '运行已取消。' });
+      flushTabQueue(tab);
       return 'structural';
     case 'session':
       if (p.session && p.session.id) {
@@ -985,7 +989,11 @@ function handleServerEvent(msg) {
     const runId = data.runId || data.run_id || null;
     const tab = runId ? findTabForRun(runId) : activeTab();
     if (!tab) return;
+    // A queued message may already be starting the next run on this tab; a late
+    // terminal event for the finished run must not complete the new one.
+    if (tab.awaitingRunId && runId && tab.runId === runId) return;
     finishRun(tab, data);
+    if (tab.runStatus !== 'error') flushTabQueue(tab);
     if (state.view === 'chat') {
       if (state.activeTabId === tab.id) renderChat();
       const panel = $('sessions-panel');
@@ -1000,6 +1008,7 @@ function handleServerEvent(msg) {
     const runId = data.runId || data.run_id || null;
     const tab = runId ? findTabForRun(runId) : activeTab();
     if (!tab) return;
+    if (tab.awaitingRunId && runId && tab.runId === runId) return;
     failRun(tab, data.error || data.message || '运行失败');
     if (state.view === 'chat' && state.activeTabId === tab.id) renderChat();
     renderTabs();
@@ -1192,6 +1201,38 @@ function autoResize(node) {
   node.style.height = h + 'px';
 }
 
+function renderQueue() {
+  const box = $('composer-queue');
+  if (!box) return;
+  const tab = activeTab();
+  const items = tab && tab.queue ? tab.queue.list('') : [];
+  box.hidden = items.length === 0;
+  if (!items.length) {
+    clear(box);
+    return;
+  }
+  clear(box);
+  const label = tab.streaming ? '排队中' : '待发送';
+  box.append(el('span', { class: 'queue-label', text: `${label} · ${items.length}` }));
+  for (const it of items) {
+    box.append(el('span', { class: 'queue-chip', title: it.text },
+      el('span', { class: 'queue-text', text: it.text }),
+      el('button', {
+        type: 'button', class: 'queue-remove', 'data-queue-remove': it.id,
+        title: '移除这条排队消息', 'aria-label': '移除排队消息', text: '×',
+      })));
+  }
+}
+
+/** Send the next queued message for a tab once its current run has finished. */
+function flushTabQueue(tab) {
+  if (!tab || !tab.queue || tab.streaming || state.conn.state !== 'ready') return;
+  const next = tab.queue.shift('');
+  if (!next) return;
+  if (state.activeTabId === tab.id) renderQueue();
+  sendText(tab, next.text);
+}
+
 async function sendMessage() {
   const input = $('composer-input');
   if (!input) return;
@@ -1203,19 +1244,29 @@ async function sendMessage() {
   }
   const tab = ensureActiveTab();
   if (tab.streaming) {
-    toast('当前标签仍在运行，请等待完成或取消后再发送');
+    tab.queue.enqueue('', text);
+    input.value = '';
+    autoResize(input);
+    renderQueue();
+    updateComposerState();
     return;
   }
+  input.value = '';
+  autoResize(input);
+  await sendText(tab, text);
+}
+
+async function sendText(tab, text) {
+  if (!tab || !text) return;
   tab.messages.push({ kind: 'user', text });
   tab.streaming = true;
   tab.doneSeen = false;
   tab.runStatus = 'running';
   tab.awaitingRunId = true;
   state.awaitingTabs.push(tab.id);
-  input.value = '';
-  autoResize(input);
-  renderChat();
+  if (state.activeTabId === tab.id) renderChat();
   renderTabs();
+  updateComposerState();
   try {
     const params = { message: text };
     if (tab.sessionId) params.sessionId = tab.sessionId;
@@ -1269,6 +1320,8 @@ function updateComposerState() {
     else if (tab && tab.runStatus === 'done') text = '已完成';
     else if (tab && tab.runStatus === 'error') text = '运行失败';
     else if (tab && tab.runStatus === 'cancelled') text = '已取消';
+    const queued = tab && tab.queue ? tab.queue.size : 0;
+    if (queued) text += ` · 已排队 ${queued} 条`;
     if (tab && tab.usage) {
       const u = tab.usage;
       text += ` · tokens ${u.inputTokens ?? u.input_tokens ?? 0}/${u.outputTokens ?? u.output_tokens ?? 0}`;
@@ -1279,8 +1332,11 @@ function updateComposerState() {
   if (btnStop) btnStop.hidden = !(ready && tab && tab.streaming && tab.runId);
   if (input) {
     input.disabled = !ready;
-    input.placeholder = ready ? '输入消息…' : (state.invite ? '等待主机连接…' : '请先配对主机');
+    input.placeholder = !ready
+      ? (state.invite ? '等待主机连接…' : '请先配对主机')
+      : (tab && tab.streaming ? '可继续输入，发送后排队…' : '输入消息…');
   }
+  renderQueue();
 }
 
 /* ------------------------------------------------------------- sessions */
@@ -2349,6 +2405,17 @@ function bindEvents() {
     });
   }
   if ($('btn-stop')) $('btn-stop').addEventListener('click', cancelActiveRun);
+  if ($('composer-queue')) {
+    $('composer-queue').addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-queue-remove]');
+      if (!btn) return;
+      const tab = activeTab();
+      if (!tab || !tab.queue) return;
+      tab.queue.take(btn.dataset.queueRemove);
+      renderQueue();
+      updateComposerState();
+    });
+  }
 
   // tasks
   if ($('task-form')) $('task-form').addEventListener('submit', (e) => {

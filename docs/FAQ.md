@@ -223,7 +223,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 271 个测试（macOS 实测 269 通过、2 项平台专用用例跳过）
+npm test              # 276 个测试（macOS 实测 274 通过、2 项平台专用用例跳过）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

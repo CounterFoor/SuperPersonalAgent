@@ -395,6 +395,25 @@ details[open] > summary .summary-chevron { transform: rotate(90deg); }
 /* Composer */
 .composer-wrap { flex: 0 0 auto; padding: 8px 20px 16px; background: linear-gradient(180deg, transparent, rgba(10, 14, 20, 0.9) 26%); }
 .composer-context { max-width: 840px; margin: 0 auto 6px; }
+.composer-queue {
+  max-width: 840px; margin: 0 auto 6px; padding: 0 2px;
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.composer-queue[hidden] { display: none; }
+.queue-label { font-size: 10.5px; color: var(--text-faint); flex: 0 0 auto; }
+.queue-chip {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 240px;
+  padding: 3px 4px 3px 9px; border-radius: 10px;
+  border: 1px solid var(--border-strong); background: rgba(21, 30, 41, 0.9);
+  font-size: 11px; color: var(--text);
+}
+.queue-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.queue-remove {
+  flex: 0 0 auto; width: 16px; height: 16px; padding: 0; line-height: 1;
+  border: 0; border-radius: 50%; background: transparent; color: var(--text-faint);
+  cursor: pointer; font-size: 12px;
+}
+.queue-remove:hover { color: var(--text); background: rgba(255, 255, 255, 0.08); }
 .composer {
   max-width: 840px; margin: 0 auto; padding: 10px 12px 8px;
   border-radius: 16px; background: rgba(21, 30, 41, 0.92);

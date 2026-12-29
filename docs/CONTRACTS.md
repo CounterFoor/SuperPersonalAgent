@@ -17,7 +17,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 | MCP | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与管理器 |
 | 核心 | `src/core/agent.js` | Agentic Loop、系统提示、记忆注入、审批桥、会话持久化、压缩、自动提取 |
 | 服务 | `src/server/index.js` | 本地 HTTP + SSE API、静态资源、run/审批编排 |
-| Web UI | `src/web/{index.html,styles.css,app.js,favicon.svg}` | 无构建、无 CDN 的中文 SPA |
+| Web UI | `src/web/{index.html,styles.css,app.js,message-queue.js,favicon.svg}` | 无构建、无 CDN 的中文 SPA（`app.js` 为 ES module） |
 | 桌面 | `desktop/{main.cjs,preload.cjs}` | Electron 无边框悬浮窗、热键、托盘、失焦隐藏 |
 | CLI | `src/cli.js` | `init / ask / chat / serve / doctor / memory / profile / sessions / tools / ingest / mcp / desktop` 等命令 |
 
@@ -291,7 +291,7 @@ await client.close();
 - **传输**：`src/remote/ws.js` 为不依赖第三方库的 WebSocket 实现；`src/remote/session.js` 做握手、心跳、帧与审计；`src/remote/gateway.js` 把本机 HTTP API 映射为 RPC 方法：`ping`、`state.get`、`sessions.list/get/create/update/delete`、`chat.send`（可带 `access`）、`runs.cancel`、`approvals.respond`、`memories.list/add/delete/approve/reject`、`profile.get/set/delete`、`tasks.list/get/create/resume`、`tools.list`、`skills.list`、`audit.list`、`stats.get`、`jobs.list/output/kill`；其中 `sessions.update {id, title?, access?}` 映射为 `PATCH /api/sessions/:id`；错误信息脱敏并截断（`sanitizeErrorMessage`），参数有大小上限。
 - **直连与中转**：`src/remote/direct.js` 启动 HTTPS/WSS 直连网关（默认端口 8443，需证书；`checkDirectOrigin` 校验 Host/Origin 白名单）并提供本地回环 API；`src/relay/server.js` 是只转发密文的 WebSocket 中转（房间名与大小限制；非回环监听须 TLS）；`src/remote/relay-client.js` 让主机主动连接 Relay。
 - **CLI**：`spa remote invite|serve|relay`（见 `node src/cli.js remote --help`）。邀请含 PSK，只应通过可信渠道发给自己的手机。
-- **移动端**：`src/mobile/` 是 `/m/` 提供的 PWA（`app.js`、`protocol.js`、`sw.js`、manifest）；`mobile/` 是 uni-app 跨端 App（Vue 3 + Vite，页面见 `mobile/pages.json`，H5 构建 `npm --prefix mobile run build:h5`，产物在 `mobile/dist/build/h5`）。原生 HarmonyOS Next / iOS / Android 未在本机真机构建验证；H5 只验证构建成功，未做真实浏览器交互验证。
+- **移动端**：`src/mobile/` 是 `/m/` 提供的 PWA（`app.js`、`protocol.js`、`message-queue.js`、`sw.js`、manifest；Service Worker 缓存名 `spa-mobile-shell-v2` 并预缓存 `message-queue.js`）；`mobile/` 是 uni-app 跨端 App（Vue 3 + Vite，页面见 `mobile/pages.json`，H5 构建 `npm --prefix mobile run build:h5`，产物在 `mobile/dist/build/h5`）。移动 PWA 每个标签页有独立的待发送消息队列：当前运行流式输出时仍可输入并发送，消息进入该标签的队列并在对话区上方显示可移除的排队 chip，当前运行完成或被取消后自动发送下一条；运行失败时队列保留，等待用户手动重发或移除。原生 HarmonyOS Next / iOS / Android 未在本机真机构建验证；H5 只验证构建成功，未做真实浏览器交互验证。
 - **限制**：远程网关默认关闭（`remote.enabled:false`）；真实公网 Relay、真实 CA 证书与真实设备网络未测试；见 `docs/SECURITY.md`。
 
 ## 8. Web UI（`src/web/*`）
@@ -299,6 +299,7 @@ await client.close();
 纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
 - 布局：窄侧栏（新建会话、会话搜索与列表、记忆、工具/设置）、主聊天区、输入框；桌面模式有可拖拽顶栏（`-webkit-app-region: drag`，按钮 `no-drag`）、隐藏与图钉按钮；浏览器模式自适应。
 - 聊天：逐步读取 `fetch` 流并解析 SSE；渲染安全 Markdown（先转义 HTML，支持代码块、行内代码、粗斜体、标题、列表、http/https 链接）、可折叠 reasoning、工具调用卡片、审批卡片（批准/拒绝）、记忆引用 chips、usage、停止按钮；处理错误与重试。
+- 边生成边排队输入：生成期间输入框保持可编辑，按 Enter 或点击发送不会丢弃文本，而是进入当前会话的消息队列（`src/web/message-queue.js`，按会话 id 隔离，新会话的首条运行绑定服务端返回的会话 id；草稿队列在新建会话或中止切换时清空）。输入框上方 `#composer-queue` 以「排队中/待发送 · N」和可截断的 chip 展示排队内容，点击 × 可移除单条；当前运行结束（完成、取消或服务端直接关闭流）时自动发送下一条；若以 `error` 结束则保留队列，此时按 Enter（输入框为空）或清空后再次发送都会触发队列。
 - 对话权限：输入框右侧提供「默认权限 / 完全权限」切换（`#access-toggle`，`aria-checked` 表示当前值）；无活动会话时仅作为新会话的初始权限，有活动会话时立即 `PATCH /api/sessions/:id {access}` 并乐观更新界面，失败时回滚并提示；每次 `POST /api/chat` 都携带当前 `access` 字段；顶栏副标题在完全权限时追加「完全权限」提示。
 - 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；待确认记忆区（`GET /api/memories?status=pending`）支持「批准」（可附带 `replaceIds` 替换冲突旧记忆）与「拒绝」并显示冲突提示；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示、**自定义系统提示词**：编辑、保存、恢复默认、预览有效提示词）；「邮件」面板（账户增删与连接测试、各账户/全部账户的邮件列表、按关键词搜索、邮件正文阅读）。除系统提示词与邮件账户外，不提供其他配置编辑。
 - 所有写请求（含 DELETE）都发送 `Content-Type: application/json`，满足服务端来源校验。模型输出不可信：不使用未转义的 `innerHTML`。
@@ -325,7 +326,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词 + 对话权限共 22 个测试文件、271 个用例（macOS 实测 269 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js`、`access.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词 + 对话权限共 23 个测试文件、276 个用例（macOS 实测 274 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js`、`access.test.js`、`message-queue.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

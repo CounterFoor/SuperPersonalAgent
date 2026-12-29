@@ -4,12 +4,13 @@
  * direct host endpoint or the relay. Navigation uses network-first with a
  * cached shell fallback; static assets use cache-first with background fill.
  */
-const CACHE_NAME = 'spa-mobile-shell-v1';
+const CACHE_NAME = 'spa-mobile-shell-v2';
 const SHELL = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './message-queue.js',
   './protocol.js',
   './manifest.webmanifest',
   './icon.svg',
