@@ -15,7 +15,6 @@ out/
 
 # internal build coordination / logs (not part of the public project)
 ops/
-AGENTS.md
 .memsearch/
 
 # editors & OS noise
