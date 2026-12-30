@@ -67,6 +67,23 @@ export function defaultConfig() {
         enabled: true,
         blocks: { human: 1200, persona: 1200, active_task: 800 },
       },
+      relations: {
+        enabled: true,
+        autoLink: true,
+        defaultRelation: 'similar',
+        allowed: ['similar', 'supports', 'contradicts', 'causes', 'refines'],
+        minWeight: 0.55,
+      },
+      dreaming: {
+        enabled: false,
+        intervalMs: 21600000,
+        idleAfterMs: 1800000,
+        maxSessions: 10,
+        maxMessagesPerSession: 20,
+        maxMemories: 100,
+        maxProposals: 10,
+        requireConfirmation: true,
+      },
     },
     task: {
       verification: true,
@@ -99,7 +116,25 @@ export function defaultConfig() {
       width: 620,
       height: 780,
     },
-    agent: { name: 'SPA', workspace: '', systemPrompt: '' },
+    agent: {
+      name: 'SPA',
+      workspace: '',
+      systemPrompt: '',
+      proactive: {
+        enabled: false,
+        intervalMs: 300000,
+        confidenceThreshold: 0.75,
+        maxCandidates: 5,
+        maxContextChars: 6000,
+        requireConfirmation: true,
+      },
+    },
+    triggers: {
+      enabled: false,
+      maxThreads: 50,
+      maxEventsPerThread: 200,
+      allowSlowPath: true,
+    },
     email: defaultEmailConfig(),
     remote: {
       enabled: false,
@@ -196,8 +231,18 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   const config = deepMerge(defaultConfig(), fileConfig);
 
   // Light shape validation — helpful errors instead of cryptic crashes later.
-  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote', 'email']) {
+  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote', 'email', 'triggers']) {
     if (!isPlainObject(config[key])) throw new ConfigError(`配置项 "${key}" 必须是对象`);
+  }
+  for (const [sectionPath, section] of [
+    ['memory.relations', config.memory.relations],
+    ['memory.dreaming', config.memory.dreaming],
+    ['agent.proactive', config.agent.proactive],
+  ]) {
+    if (!isPlainObject(section)) throw new ConfigError(`配置项 "${sectionPath}" 必须是对象`);
+  }
+  if (!Array.isArray(config.memory.relations.allowed)) {
+    throw new ConfigError('配置项 "memory.relations.allowed" 必须是数组');
   }
   if (!isPlainObject(config.mcp.servers)) throw new ConfigError('配置项 "mcp.servers" 必须是对象');
   if (!Array.isArray(config.email.accounts)) config.email.accounts = [];

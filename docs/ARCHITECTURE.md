@@ -507,6 +507,8 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 
 P1 追加端点（完整字段以 [CONTRACTS.md](CONTRACTS.md) 与 `src/server/index.js` 为准）：`GET /api/audit`（`type`、`since`、`offset`、`limit`、`sessionId` 过滤，返回 `{entries, total, limit, offset, offsetExceeded?}`；`limit` 上限 500；保留上限与天数由 `config.audit` 控制，服务器启动时和每小时内部清理，没有 HTTP prune 端点）；`GET /api/stats`；`GET /api/tasks`、`POST /api/tasks`、`GET /api/tasks/:id`（恢复通过 CLI `spa task resume`，没有 HTTP resume/PATCH/DELETE）；`GET /api/jobs`（后台作业输出与终止通过 `job_output` / `job_kill` 工具，没有 HTTP 端点）；`GET /api/skills`；`/m/` 与 `/m/*` 由 `src/mobile/` 提供静态 PWA（`/m` 重定向到 `/m/`）；`GET /api/memories` 支持 `asOf`、`cursor`、`limit`、`status`、`scope`；`GET /api/profile` 支持 `block` 并返回 `blocks`；`POST /api/chat` 可携带 `runId`（并发 run，超限返回 `TOO_MANY_RUNS`）与 `delegated_run`（委派子运行）。
 
+P2 追加端点：`GET /api/features/config`（一次返回 `dreaming/proactive/relations/triggers` 四块配置）；`GET|PUT /api/features/config/:feature`（`feature ∈ dreaming|proactive|relations|triggers`，校验后原子写回 `config.json`，更新内存配置与对应调度器）；`POST /api/dream`（手动运行一次整理，返回 `{ok, ...result}`，并发时 409，缺 Provider 400）、`GET /api/dream/proposals?status=pending|applied|rejected|all&limit=`、`POST /api/dream/proposals/:id/apply|reject`；`POST /api/proactive/run`（手动扫描，返回 `{ok, ...result}`）、`GET /api/proactive/suggestions?status=pending|active|all&limit=`、`POST /api/proactive/suggestions/:id/confirm|reject`；`GET|POST /api/memories/:id/links`（列出/创建类型化链接）、`POST /api/memories/:id/evolve`（演化记忆）；`GET|POST /api/threads`、`GET /api/threads/:id/events?limit=` 与 `POST /api/threads/:id/events`（写入事件并按订阅/触发器执行 Fast/Slow Path）、`GET|POST /api/subscriptions`、`GET|POST /api/triggers`、`GET /api/triggers/dispatches`（派发记录；不会撞上 `/api/triggers/:id`）；`/api/threads/:id`、`/api/subscriptions/:id`、`/api/triggers/:id` 另支持 GET/PATCH/DELETE。具体请求/响应字段见 [CONTRACTS.md](CONTRACTS.md) 7.6 节。
+
 | 方法 + 路径 | 请求 | 响应 |
 |---|---|---|
 | `GET /healthz` | — | `{ok:true, app:'spa', version:'0.1.0'}` |
@@ -645,6 +647,10 @@ stateDiagram-v2
 | `tools.jobs` | `{maxJobs:16, maxOutputBytes:1048576, retentionMs:3600000}` | 后台作业上限与保留策略 |
 | `context.maxParallelToolCalls` | `4` | 单步可并行执行的只读工具批上限 |
 | `memory.layers` | 分块档案/证据检索配置（以 `src/config.js` 为准） | 分块记忆层配置 |
+| `memory.relations` | `{enabled:true, autoLink:true, defaultRelation:'similar', allowed:['similar','supports','contradicts','causes','refines'], minWeight:0.55}` | 类型化记忆关系开关、自动 `similar` 链接、允许的关系集合与链接权重下限 |
+| `memory.dreaming` | `{enabled:false, intervalMs:21600000, idleAfterMs:1800000, maxSessions:10, maxMessagesPerSession:20, maxMemories:100, maxProposals:10, requireConfirmation:true}` | 离线 Dreaming 整理：默认关闭、仅在 `spa serve` 进程内定时；提案默认需确认 |
+| `agent.proactive` | `{enabled:false, intervalMs:300000, confidenceThreshold:0.75, maxCandidates:5, maxContextChars:6000, requireConfirmation:true}` | 主动扫描：只生成待确认 `proactive` 提案，不自动执行工具；默认关闭 |
+| `triggers` | `{enabled:false, maxThreads:50, maxEventsPerThread:200, allowSlowPath:true}` | Thread/Subscribe/Trigger 分发；默认关闭；Slow Path 可独立关闭 |
 | `watchdog` | `{enabled:false, stallMs:120000, intervalMs:5000}` | 进程内看门狗自纠错：停滞超过 `stallMs` 中止当前 run 并记录 `watchdog_stop`；默认关闭 |
 | `audit` | `{maxEntries:5000, retentionDays:30}` | 审计日志保留上限；启动时与每小时内部清理默认使用 |
 | `remote` | `{enabled:false, mode:'relay', room:'', psk:'', relayUrl:'', hostKeyPath:'', devices:[], direct:{host:'127.0.0.1', port:8443, cert:'', key:'', allowedHosts:[]}, limits:{maxClients:8, maxMessageBytes:262144, ratePerSec:60}}` | 远程 E2EE 网关（直连/中转）配置；`enabled` 默认关闭；`direct.cert`/`key` 为用户自带 TLS 证书（不自动生成）；详见 [SECURITY.md](SECURITY.md) |
@@ -686,6 +692,12 @@ stateDiagram-v2
 | `tests/p1_mobile.test.js` | 以最新实测为准 | `/m/` 静态 PWA 与 `src/mobile/` 模块（协议/应用逻辑） |
 | `tests/p1_mobile_app.test.js` | 以最新实测为准 | `mobile/` uni-app 应用相关断言 |
 | `tests/message-queue.test.js` | 5 | Web/移动端消息队列（按会话/标签 FIFO、去空白、移除、移动与清空）以及两端「生成中排队 + 结束后自动 flush」的接线断言（`src/web/app.js`、`src/mobile/app.js`、`message-queue.js` 与 `#composer-queue`） |
+| `tests/memory_relations.test.js` | 13 | S13 类型化关系校验/upsert/审计、旧 `related` 兼容、解除链接、入/出链接列表、`getMemory` 带链接、按 relation 过滤遍历、`evolveMemory` 演化与审计、自动链接配置（defaultRelation/allowed/minWeight/autoLink） |
+| `tests/dreaming.test.js` | 12 | S10 表创建、提案校验与过滤、配置数量上限、围栏/嵌入 JSON 解析、`merge/close/insight/link/supersede` 应用、拒绝、待确认排序与过滤、目标记忆删除后拒绝、模型输出异常处理 |
+| `tests/proactive.test.js` | 10 | S4 配置默认值/别名/夹取、模型候选过滤与阈值边界、`maxCandidates`、待确认 `proactive` 提案与审计、不自动批准/不修改活跃记忆、去重、上下文截断、异常/取消 |
+| `tests/triggers.test.js` | 17 | S2 配置、JSON 条件匹配、模板渲染、五张表 CRUD/校验、事件入线程、Fast Path 触发与订阅、Slow Path 异步运行/错误/跳过、审计、级联删除、线程与事件上限 |
+| `tests/p2_server.test.js` | 11 | 四块功能配置 GET/PUT 校验与原子持久化、Dreaming/Proactive 路由与确认/拒绝（mock LLM）、记忆关系/演化路由、Thread/订阅/触发器 CRUD 与事件分发、Slow Path 成功/失败/跳过、调度器 arm/re-arm/clear 与 409 并发保护 |
+| `tests/p2_web.test.js` | 14 | Web「智能功能」面板导航/结构/元素 id/事件绑定/接口方法覆盖、渲染转义与防御式数组处理、JSON 解析错误、加载函数异常处理、纯函数行为、`node --check` |
 | `tests/p1_relay.test.js` | 以最新实测为准 | `src/relay/server.js` 中转：房间/角色配对、只转发密文、限速、TLS 要求、`/m` 静态 |
 | `tests/server.test.js` | 12 | health/state/tools/sessions CRUD/静态 UI、完整工具调用 SSE 审批流、只读免审批与拒绝写盘、cancel、memory/profile CRUD 与校验、自动抽取、provider 错误转 SSE `error`、严格 Origin（null/跨端口/跨站）、JSON Content-Type 强制、非法百分号编码 400、未预期异常泛化 500、`/api/state` MCP 错误脱敏截断 |
 | `tests/email.test.js` | 5 | 邮件引擎（注入假 `ImapFlow` 与解析器）：默认配置/密钥解析与掩码、多账户列表归一化与单账户失败隔离、`getMessage`/`search`/`testAccount`/连接缓存与 `closeAll`、`createEmailTools` 定义与只读执行（含脱敏）、默认导出函数绑定 |
@@ -695,7 +707,7 @@ stateDiagram-v2
 
 ### 10.2 运行结果与命令
 
-在 Windows 11 + Node `v26.13.0` 上实测（本次增量提交前）：`npm test`（`node --test --test-concurrency=4`）→ **139 tests, 137 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 7.6s；**P1 增量新增 8 个 `tests/p1_*.test.js` 测试文件，最终用例总数以最新实测为准**（139 为历史基线）；`npm run verify` 全部通过（静态自检 + 测试）。此前 v0.1.0 基线在 Node `v24.15.0` 上实测 `npm test` → 117 tests, 115 pass, 0 fail, 2 skipped，约 5.5s。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo`（单次 `--ask` 演示，真实触发 `time_now` 工具调用后退出）通过；`npm run demo:serve` 启动常驻演示服务；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
+在 Windows 11 + Node `v26.13.0` 上实测（P2 增量）：`npm test`（`node --test --test-concurrency=4`）→ **355 tests, 353 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 20s；`npm run verify` 静态自检与测试全部通过（需确保仓库内没有未跟踪的临时目录，例如 `.tmp/` 会被静态扫描计入）。此前 P1 基线为 276 项（274 通过、2 跳过），v0.1.0 基线为 117 项。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo` 与 `npm run demo:serve` 正常；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
 
 ### 10.3 已知限制
 
@@ -705,7 +717,8 @@ stateDiagram-v2
 - **提示词注入与敏感信息过滤是缓解而非绝对隔离**：定界符转义与规则声明降低直接注入风险，自动抽取在 `proposal` 模式下把对话内容放入待确认队列、批准后才写入（`auto` 模式直接写入）；`EXTRACT_SYSTEM`/`SUMMARY_SYSTEM` 对凭据只有提示词级禁止；P1 起审计记录 `approval_decision` 与 `watchdog_stop` 等事件并支持保留裁剪，但审计参数仍为明文存储。
 - **嵌入为词法特征哈希**：`hashed` 不是语义模型，同义但字面不同的记忆召回能力有限；切换 `embedding.provider` 后需重建 `memories.embedding` 才能保证向量兼容。
 - **工具并行（P1）**：只读且 `parallelSafe` 的工具调用可成批并行（上限 `context.maxParallelToolCalls`，默认 4）；写/exec/审批类仍逐个串行。
-- **push 通道**：P1 远程网关使用 WebSocket 推送事件（`chat.event`/`run.finished`/`run.error`）；本地服务仍无主动定时触发器，S2/S4 的定时/主动任务未实现。
+- **push 通道与 P2 定时器**：P1 远程网关使用 WebSocket 推送事件（`chat.event`/`run.finished`/`run.error`）；P2 起 `spa serve` 进程内新增 Dreaming 与 Proactive 的 `setInterval` 定时器（默认关闭，`unref()`，`close()` 清理），进程退出即停止且不跨重启恢复进行中的派发；Proactive 只写入待确认提案、不自动执行工具，SSE `proactive_suggestion` 推送尚未实现（Web 通过手动刷新/操作）；Trigger 的 Slow Path 通过后台 `Agent` 运行，不跨重启恢复。
+- **P2 数据与边界**：`memory.relations` 默认开启（保持旧自动 `similar` 链接兼容；旧的 `'related'` 关系仍可读写但不产生新审计）；`memory.dreaming`、`agent.proactive`、`triggers` 默认关闭；Dreaming/Proactive 需要可用模型 Provider，配置与运行均可由 `/api/features/config` 与 Web「智能功能」面板操作，但 Web 面板只有静态/纯函数测试，未做真实浏览器点击端到端验证；`closed` 记忆状态不参与默认活跃列表。
 - **历史加载有上限**：`MemoryStore.getMessages()` 默认最多 200 条，超长会话需依赖滚动摘要与 compaction；P1 起链接扩展已接入证据检索/主循环。
 - **平台验证不均**：Windows 11 已实测 CLI/服务端/真实 Electron；P1 移动端 H5 仅构建成功，iOS/HarmonyOS/Android 原生未真机构建，真实远程模型/真机网络未测；macOS/Linux 只做代码路径级兼容（POSIX 权限/进程组测试在非 Windows 才运行，本机被跳过），全局热键、托盘、失焦隐藏在真机桌面未自动化验证；真实远程 LLM API 未用密钥测试（OpenAI 兼容与 Anthropic 协议用本地 mock 验证）。
 - **外部工具与 MCP**：MCP 子进程继承整个环境变量，会读取其中凭据；MCP 输出只限制缓冲（4 MiB stdout 行），单次返回文本本身未设独立上限；工具与 MCP 结果进入模型上下文前只有输出截断（`tools.maxOutputChars`）。
@@ -762,30 +775,30 @@ stateDiagram-v2
 
 `docs/research/super-agent-ideas.md` §1–§4 描述的「连续/高效/主动/持久」「Router/Worker」「事件驱动」「Dreaming/Skills/Hooks」是 v2+ 方向。v1 **已落地的理念主干**：单会话 ReAct 循环与工具观测（ReAct）、分层上下文（Core≈`profile` ≤4000 字、Recall≈`sessions/messages/session_summaries`、Archival≈`memories` `kind:'document'`）、四信号混合打分中的 relevance/importance/recency/usage（Generative Agents / MemGPT）、去重与相似链接（Mem0 / A-MEM 雏形）、每轮反思抽取（Reflexion 雏形）、标准化工具接口与审批护栏（MCP 2024-11-05 / Anthropic 工具原则）、系统级入口（Open Interpreter 式悬浮框）。
 
-| # | 建议项 | v0.1.0 状态 | 代码证据 / 缺口 |
+| # | 建议项 | 当前状态 | 代码证据 / 缺口 |
 |---|---|---|---|
-| S1 | Router/Worker 双层 | 未实现 | 仅单个 `Agent.run()`，`maxSteps=24`，无子代理/任务分派 |
-| S2 | Thread/Trigger Fast/Slow Path | 未实现 | 无 `threads`/`subscriptions`/`triggers` 表，`audit` 只追加 |
-| S3 | Inline & Spill + 链式召回 | 部分实现 | `memory_context` 受 `maxInjectChars=4500` 约束、`getLinkedMemories(depth)` 存在，但 `Agent` 未内联 ID+摘要/Spill，`memory_search` 无 `nextCursor` |
-| S4 | 投机执行 / 受控主动 | 未实现 | 无后台调度、无 `proactive_suggestion` |
-| S5 | 异步 `start()`/`stop()` 全双工 | 部分实现 | `POST /api/cancel` + `cancelled` SSE 可中止；无后台 job、运行中 Web 端禁止切换会话 |
+| S1 | Router/Worker 双层 | 已实现 | `delegated_run` 委派独立会话 Worker（默认只读工具、禁止递归、返回摘要），多 run 并发 |
+| S2 | Thread/Trigger Fast/Slow Path | 已实现（默认关闭） | `src/core/triggers.js` 五张表 + Fast/Slow 分发；Server 路由与 Web 面板；Slow Path 异步 `run_agent`；见 §10.1 `triggers.test.js` |
+| S3 | Inline & Spill + 链式召回 | 已实现 | 上下文超预算保留 ID+摘要并提示续读；`getLinkedMemories(depth)`、REST `nextCursor`/`linkedIds`；`memory_search` 工具仅 query/k |
+| S4 | 投机执行 / 受控主动 | 已实现（仅提案，默认关闭） | `src/core/proactive.js` 高置信候选→待确认 `proactive` 提案 + 审计；不自动批准/不执行工具；SSE `proactive_suggestion` 未实现 |
+| S5 | 异步 `start()`/`stop()` 全双工 | 已实现 | `Agent.start()/stop(runId)`、`runId` 并发、`job_*` 后台作业工具、消息队列；见 P1 测试 |
 | S6 | 输出按信道定制 | 未实现 | 统一渲染；`?desktop=1` 仅调整 UI 紧凑度，system prompt 不含渠道策略 |
 | S7 | 存算分离 / 状态外置 | 部分实现 | `spa.db` 为唯一持久状态且 loop 与 workspace 同机；run 态在内存，不可重建 |
-| S8 | 外部 Watchdog | 部分实现 | 新增：同一工具同参数连续 `task.stallThreshold` 次触发停滞检测，写任务 `stalled` 与 `task_stalled` 事件后中止；`maxSteps`、`tools.timeoutMs`、`requestTimeoutMs` 仍是硬边界；无外部 Watchdog 进程与 `watchdog_stop` 审计 |
-| S9 | Core / Recall / Archival 三分 | 部分实现 | `profile`+`session_summaries`+`memories` 已对应；无多块 Core 与 `memoryStats()` 注入提示词 |
-| S10 | 离线 Dreaming / Sleep-time | 未实现 | `extractMemories`/`summarizeMessages` 仅随对话同步调用 |
+| S8 | 外部 Watchdog | 已实现（进程内） | 连续重复工具调用停滞检测 + `Watchdog` 无进展中止、`watchdog_stop` 审计；非独立进程 |
+| S9 | Core / Recall / Archival 三分 | 已实现 | 分块 `profile`（human/persona/active_task/general）+ `memoryStats()` 注入 + `profile_patch` |
+| S10 | 离线 Dreaming / Sleep-time | 已实现（手动/定时，默认关闭） | `src/memory/dreaming.js` 对照会话/活跃记忆生成待确认提案 `dream_proposals`，`apply`/`reject` 写审计；Server 路由与调度器、Web 面板 |
 | S11 | 情景/语义/程序记忆分层 | 部分实现 | `kind` 已含 `event/fact/procedure/insight`，无层映射与分类权重 |
 | S12 | 写入时 importance + 反思触发 | 部分实现 | JSON 抽取含 `importance` 且参与检索（0.15）；无 1–10 打分与累计阈值触发反思 |
-| S13 | 记忆链接演化与类型化关系 | 部分实现 | `linkMemories()` 与自动 ≤3 条 `similar`；无 `supports`/`contradicts`、无反向演化 |
-| S14 | 事实冲突与时序有效性 | 部分实现 | 新增：默认提案治理（`proposal`/`auto`/`off`）、待确认记忆批准/拒绝、批准时 `replaceIds` 替换冲突旧记忆；原有同 kind `dedupeThreshold=0.92` 合并与 `supersedeMemory()`；无 `validFrom/validTo`、`asOf` 检索与抽取自动失效 |
+| S13 | 记忆链接演化与类型化关系 | 已实现 | `VALID_RELATIONS`（similar/supports/contradicts/causes/refines）、`unlinkMemories`、`listMemoryLinks`、`getMemory({includeLinks})`、`getLinkedMemories(relation)`、`evolveMemory` + 审计；旧 `related` 兼容 |
+| S14 | 事实冲突与时序有效性 | 已实现 | 提案治理（`proposal`/`auto`/`off`）+ 待确认队列、`replaceIds`、`validFrom`/`validTo`/`supersededReason`、`asOf` 检索、抽取 `add/update/invalidate/supersede` |
 | S15 | 四信号检索 | 部分实现 | 向量 + 词法/FTS + recency + usage + importance；无实体/时间意图信号 |
 | S16 | 可执行技能库与自编译 | 部分实现 | 新增：`SkillStore`、`~/.spa/skills/<name>/SKILL.md`、`skill_list` / `skill_load` 渐进披露、使用统计、CLI `skills` 管理；无轨迹自动编译候选技能与人工准入/版本演进 |
-| S17 | 失败反思与自修正闭环 | 部分实现 | 新增：任务核验（写操作/Shell 退出码证据）、带错误反馈的自动修复重试（`task.maxRepairAttempts`）、仍失败报 `TASK_UNVERIFIED`、任务持久化与 `resumeTask`；无独立 `reflection_step` 写入 `insight` 记忆的结果 oracle |
-| S18 | 确定性 Hooks | 部分实现 | risk + allow/deny/ask + audit；无 `preToolUse` 钩子与命令模式 deny 规则 |
-| S19 | 并行安全工具调用 | 未实现 | `Agent.run()` 顺序 `for` 循环执行 toolCalls |
+| S17 | 失败反思与自修正闭环 | 已实现 | 任务核验（写操作/Shell 退出码证据）、自动修复重试、`TASK_UNVERIFIED`、任务持久化与恢复、只读工具失败反思 `insight`（`reflection_step`） |
+| S18 | 确定性 Hooks | 已实现 | `tools.hooks`（preToolUse/postToolUse/stop）与 `tools.denyRules`，审批决策审计 |
+| S19 | 并行安全工具调用 | 已实现 | `parallelSafe` 只读工具成批并行（`context.maxParallelToolCalls`，默认 4），写/exec 作为屏障 |
 | S20 | MCP 规范演进与能力扩展 | 部分实现 | stdio JSON-RPC `2024-11-05`、`tools/list`（含分页）、`tools/call`、`ping`；无 resources/prompts、2026-07-28 规范与 HTTP 传输，MCP 工具统一 `risk:'network'` |
 | S21 | 系统级助手操作规范 | 部分实现 | 全局热键/托盘/失焦隐藏/置顶/剪贴板安全传参已落地；系统通知、全局暂停、diff 预览、`AGENTS.md` 自动加载未实现 |
-| S22 | 可观测性与评测闭环 | 部分实现 | `audit(entry)` + `/api/audit` + SSE `usage` + 工具卡片；无事件类型过滤、统计汇总与 benchmark |
+| S22 | 可观测性与评测闭环 | 已实现（不含 benchmark） | 固定审计类型、`/api/audit` 过滤、`/api/stats` 汇总、保留策略；run/token/审批为进程内统计；无 benchmark |
 
 ---
 
@@ -804,6 +817,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 23 个测试文件（共 276 个用例；macOS 实测 274 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 29 个测试文件（共 355 个用例；Windows 实测 353 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

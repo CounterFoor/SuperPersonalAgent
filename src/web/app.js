@@ -15,6 +15,7 @@ const el = {
   btnNewChat: $('btn-new-chat'),
   navChat: $('btn-nav-chat'),
   navMemory: $('btn-nav-memory'),
+  navFeatures: $('btn-nav-features'),
   navEmail: $('btn-nav-email'),
   navTools: $('btn-nav-tools'),
   railStatus: $('rail-status'),
@@ -36,6 +37,7 @@ const el = {
 
   panelChat: $('panel-chat'),
   panelMemory: $('panel-memory'),
+  panelFeatures: $('panel-features'),
   panelTools: $('panel-tools'),
   panelEmail: $('panel-email'),
   chatScroll: $('chat-scroll'),
@@ -106,6 +108,97 @@ const el = {
   btnEmailReaderClose: $('btn-email-reader-close'),
   emailMessageList: $('email-message-list'),
 
+  btnFeaturesRefresh: $('btn-features-refresh'),
+
+  featDreamingEnabled: $('feat-dreaming-enabled'),
+  featDreamingInterval: $('feat-dreaming-interval'),
+  featDreamingMaxSessions: $('feat-dreaming-max-sessions'),
+  featDreamingMaxMemories: $('feat-dreaming-max-memories'),
+  featDreamingMaxProposals: $('feat-dreaming-max-proposals'),
+  featDreamingRequireConfirmation: $('feat-dreaming-require-confirmation'),
+  btnDreamingSave: $('btn-dreaming-save'),
+  btnDreamingRun: $('btn-dreaming-run'),
+  dreamResult: $('dream-result'),
+  dreamProposalsCount: $('dream-proposals-count'),
+  btnDreamProposalsRefresh: $('btn-dream-proposals-refresh'),
+  dreamProposalsList: $('dream-proposals-list'),
+
+  featProactiveEnabled: $('feat-proactive-enabled'),
+  featProactiveInterval: $('feat-proactive-interval'),
+  featProactiveConfidence: $('feat-proactive-confidence'),
+  featProactiveMaxCandidates: $('feat-proactive-max-candidates'),
+  btnProactiveSave: $('btn-proactive-save'),
+  btnProactiveRun: $('btn-proactive-run'),
+  proactiveResult: $('proactive-result'),
+  proactiveSuggestionsCount: $('proactive-suggestions-count'),
+  btnProactiveRefresh: $('btn-proactive-refresh'),
+  proactiveSuggestionsList: $('proactive-suggestions-list'),
+
+  featRelationsEnabled: $('feat-relations-enabled'),
+  featRelationsAutoLink: $('feat-relations-autolink'),
+  featRelationsMinWeight: $('feat-relations-min-weight'),
+  btnRelationsSave: $('btn-relations-save'),
+  relationsMemorySelect: $('relations-memory-select'),
+  relationsMemoryId: $('relations-memory-id'),
+  relationsMemoryOptions: $('relations-memory-options'),
+  btnRelationsLoadLinks: $('btn-relations-load-links'),
+  btnRelationsRefresh: $('btn-relations-refresh'),
+  relationsLinksList: $('relations-links-list'),
+  relationsLinkForm: $('relations-link-form'),
+  relationsLinkTarget: $('relations-link-target'),
+  relationsLinkRelation: $('relations-link-relation'),
+  relationsLinkWeight: $('relations-link-weight'),
+  btnRelationsCreateLink: $('btn-relations-create-link'),
+  relationsEvolveForm: $('relations-evolve-form'),
+  relationsEvolveContent: $('relations-evolve-content'),
+  relationsEvolveKind: $('relations-evolve-kind'),
+  relationsEvolveRelation: $('relations-evolve-relation'),
+  relationsEvolveReason: $('relations-evolve-reason'),
+  btnRelationsEvolve: $('btn-relations-evolve'),
+
+  featTriggersEnabled: $('feat-triggers-enabled'),
+  featTriggersMaxThreads: $('feat-triggers-max-threads'),
+  featTriggersMaxEvents: $('feat-triggers-max-events'),
+  featTriggersAllowSlow: $('feat-triggers-allow-slow'),
+  btnTriggersSave: $('btn-triggers-save'),
+  btnTriggersRefresh: $('btn-triggers-refresh'),
+  threadsCount: $('threads-count'),
+  threadsList: $('threads-list'),
+  threadCreateForm: $('thread-create-form'),
+  threadName: $('thread-name'),
+  threadDescription: $('thread-description'),
+  btnThreadCreate: $('btn-thread-create'),
+  subscriptionsCount: $('subscriptions-count'),
+  subscriptionsList: $('subscriptions-list'),
+  subscriptionCreateForm: $('subscription-create-form'),
+  subscriptionThread: $('subscription-thread'),
+  subscriptionMode: $('subscription-mode'),
+  subscriptionSession: $('subscription-session'),
+  subscriptionFilter: $('subscription-filter'),
+  subscriptionEnabled: $('subscription-enabled'),
+  btnSubscriptionCreate: $('btn-subscription-create'),
+  triggersCount: $('triggers-count'),
+  triggersList: $('triggers-list'),
+  triggerCreateForm: $('trigger-create-form'),
+  triggerThread: $('trigger-thread'),
+  triggerName: $('trigger-name'),
+  triggerEventType: $('trigger-event-type'),
+  triggerPattern: $('trigger-pattern'),
+  triggerAction: $('trigger-action'),
+  triggerPrompt: $('trigger-prompt'),
+  triggerEnabled: $('trigger-enabled'),
+  btnTriggerCreate: $('btn-trigger-create'),
+  threadEventForm: $('thread-event-form'),
+  eventThread: $('event-thread'),
+  eventType: $('event-type'),
+  eventPayload: $('event-payload'),
+  btnEventSend: $('btn-event-send'),
+  eventResult: $('event-result'),
+  btnEventsRefresh: $('btn-events-refresh'),
+  threadEventsList: $('thread-events-list'),
+  btnDispatchesRefresh: $('btn-dispatches-refresh'),
+  triggersDispatchesList: $('triggers-dispatches-list'),
+
   dialogBackdrop: $('dialog-backdrop'),
   dialogTitle: $('dialog-title'),
   dialogDesc: $('dialog-desc'),
@@ -138,6 +231,14 @@ const state = {
   emailToken: 0,             // invalidate stale email list responses
   emailReaderToken: 0,       // invalidate stale message-detail responses
   emailTesting: new Set(),   // account ids with a connection test in flight
+  featureMemories: [],       // memories offered in the relation inspector
+  featureThreads: [],        // threads shown in the triggers section
+  featureSubscriptions: [],
+  featureTriggers: [],
+  featureDispatches: [],
+  featureEvents: [],
+  featureEventsThreadId: null,
+  featureBusy: new Set(),    // feature actions in flight
   lastUserMessage: '',
   run: null,                 // render state for current streamed answer
   systemPromptCustom: '',
@@ -149,6 +250,13 @@ const messageQueue = createMessageQueue();
 const KIND_LABELS = {
   fact: '事实', preference: '偏好', profile: '档案', event: '事件',
   procedure: '流程', insight: '洞察', document: '文档',
+};
+const RELATION_KEYS = ['similar', 'supports', 'contradicts', 'causes', 'refines'];
+const RELATION_LABELS = {
+  similar: '相似', supports: '支持', contradicts: '矛盾', causes: '因果', refines: '细化',
+};
+const DREAM_TYPE_LABELS = {
+  merge: '合并', supersede: '取代', close: '关闭', insight: '洞察', link: '关联',
 };
 const RISK_LABELS = { read: 'read', write: 'write', exec: 'exec', privacy: 'privacy', network: 'network', mcp: 'mcp' };
 
@@ -552,6 +660,11 @@ function updateHeader() {
   if (state.panel === 'email') {
     el.headerTitle.textContent = '邮件';
     el.headerSubtitle.textContent = '多账号统一读取（只读）';
+    return;
+  }
+  if (state.panel === 'features') {
+    el.headerTitle.textContent = '智能功能';
+    el.headerSubtitle.textContent = '离线整理 · 受控主动 · 记忆关系 · 订阅与触发';
     return;
   }
   const active = state.sessions.find((s) => s.id === state.activeSessionId);
@@ -1931,6 +2044,957 @@ async function openEmailMessage(index, item) {
   }
 }
 
+/* --------------------------------------------------------- features panel */
+
+function asArray(data, key) {
+  if (Array.isArray(data)) return data;
+  if (data && Array.isArray(data[key])) return data[key];
+  return [];
+}
+
+function parseFeatureJson(value, label) {
+  const text = String(value ?? '').trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`${label} 不是合法 JSON：${err.message}`);
+  }
+}
+
+function prettyJson(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') {
+    const parsed = parseMaybeJson(value);
+    if (parsed === null) return value;
+    try { return JSON.stringify(parsed, null, 2); } catch { return value; }
+  }
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+
+function featureInt(input, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(input?.value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(n)));
+}
+
+function featureFloat(input, fallback, min = 0, max = 1) {
+  const n = Number(input?.value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function setFeatureResult(node, text, kind = '') {
+  if (!node) return;
+  node.className = `feature-result${kind ? ' ' + kind : ''}`;
+  node.textContent = text;
+  node.hidden = false;
+}
+
+function clearFeatureResult(node) {
+  if (!node) return;
+  node.hidden = true;
+  node.textContent = '';
+  node.className = 'feature-result';
+}
+
+async function withFeatureBusy(key, btn, fn) {
+  if (state.featureBusy.has(key)) return undefined;
+  state.featureBusy.add(key);
+  if (btn) btn.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    state.featureBusy.delete(key);
+    if (btn) btn.disabled = false;
+  }
+}
+
+// --- shared config load/save ---
+
+function fillFeatureConfig(data) {
+  let cfg = {};
+  if (data && (data.dreaming || data.proactive || data.relations || data.triggers)) cfg = data;
+  else if (data?.config && (data.config.dreaming || data.config.proactive || data.config.relations || data.config.triggers)) cfg = data.config;
+  else if (data?.features) cfg = data.features;
+
+  const d = cfg.dreaming || {};
+  el.featDreamingEnabled.checked = Boolean(d.enabled);
+  el.featDreamingInterval.value = String(Math.max(1, Math.round(Number(d.intervalMs ?? 21600000) / 60000)));
+  el.featDreamingMaxSessions.value = String(Number.isFinite(Number(d.maxSessions)) ? Number(d.maxSessions) : 10);
+  el.featDreamingMaxMemories.value = String(Number.isFinite(Number(d.maxMemories)) ? Number(d.maxMemories) : 100);
+  el.featDreamingMaxProposals.value = String(Number.isFinite(Number(d.maxProposals)) ? Number(d.maxProposals) : 10);
+  el.featDreamingRequireConfirmation.checked = d.requireConfirmation !== false;
+
+  const p = cfg.proactive || {};
+  el.featProactiveEnabled.checked = Boolean(p.enabled);
+  el.featProactiveInterval.value = String(Math.max(1, Math.round(Number(p.intervalMs ?? 300000) / 60000)));
+  el.featProactiveConfidence.value = String(Number.isFinite(Number(p.confidenceThreshold)) ? Number(p.confidenceThreshold) : 0.75);
+  el.featProactiveMaxCandidates.value = String(Number.isFinite(Number(p.maxCandidates)) ? Number(p.maxCandidates) : 5);
+
+  const r = cfg.relations || {};
+  el.featRelationsEnabled.checked = r.enabled !== false;
+  el.featRelationsAutoLink.checked = r.autoLink !== false;
+  const allowed = Array.isArray(r.allowed) ? r.allowed : null;
+  for (const key of RELATION_KEYS) {
+    const box = $(`feat-relations-allowed-${key}`);
+    if (box) box.checked = allowed ? allowed.includes(key) : true;
+  }
+  el.featRelationsMinWeight.value = String(Number.isFinite(Number(r.minWeight)) ? Number(r.minWeight) : 0.55);
+
+  const t = cfg.triggers || {};
+  el.featTriggersEnabled.checked = Boolean(t.enabled);
+  el.featTriggersMaxThreads.value = String(Number.isFinite(Number(t.maxThreads)) ? Number(t.maxThreads) : 50);
+  el.featTriggersMaxEvents.value = String(Number.isFinite(Number(t.maxEventsPerThread)) ? Number(t.maxEventsPerThread) : 200);
+  el.featTriggersAllowSlow.checked = t.allowSlowPath !== false;
+}
+
+async function loadFeatureConfig() {
+  try {
+    const data = await api('/api/features/config');
+    fillFeatureConfig(data);
+  } catch (err) {
+    toast('加载智能功能配置失败：' + err.message, 'error');
+  }
+}
+
+async function saveDreamingConfig() {
+  return withFeatureBusy('save-dreaming', el.btnDreamingSave, async () => {
+    try {
+      const intervalMinutes = Math.max(1, featureFloat(el.featDreamingInterval, 360, 1, 10080));
+      await api('/api/features/config/dreaming', {
+        method: 'PUT',
+        body: {
+          enabled: el.featDreamingEnabled.checked,
+          intervalMs: Math.round(intervalMinutes * 60000),
+          maxSessions: featureInt(el.featDreamingMaxSessions, 10),
+          maxMemories: featureInt(el.featDreamingMaxMemories, 100),
+          maxProposals: featureInt(el.featDreamingMaxProposals, 10),
+          requireConfirmation: el.featDreamingRequireConfirmation.checked,
+        },
+      });
+      toast('离线整理设置已保存', 'ok');
+      await loadFeatureConfig();
+    } catch (err) {
+      toast('保存离线整理设置失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function saveProactiveConfig() {
+  return withFeatureBusy('save-proactive', el.btnProactiveSave, async () => {
+    try {
+      const intervalMinutes = Math.max(1, featureFloat(el.featProactiveInterval, 5, 1, 1440));
+      await api('/api/features/config/proactive', {
+        method: 'PUT',
+        body: {
+          enabled: el.featProactiveEnabled.checked,
+          intervalMs: Math.round(intervalMinutes * 60000),
+          confidenceThreshold: featureFloat(el.featProactiveConfidence, 0.75, 0, 1),
+          maxCandidates: featureInt(el.featProactiveMaxCandidates, 5, 1, 20),
+        },
+      });
+      toast('受控主动设置已保存', 'ok');
+      await loadFeatureConfig();
+    } catch (err) {
+      toast('保存受控主动设置失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function saveRelationsConfig() {
+  return withFeatureBusy('save-relations', el.btnRelationsSave, async () => {
+    try {
+      const allowed = RELATION_KEYS.filter((key) => {
+        const box = $(`feat-relations-allowed-${key}`);
+        return Boolean(box && box.checked);
+      });
+      if (!allowed.length) {
+        toast('至少需要勾选一种允许的关系类型', 'error');
+        return;
+      }
+      await api('/api/features/config/relations', {
+        method: 'PUT',
+        body: {
+          enabled: el.featRelationsEnabled.checked,
+          autoLink: el.featRelationsAutoLink.checked,
+          allowed,
+          minWeight: featureFloat(el.featRelationsMinWeight, 0.55, 0, 1),
+        },
+      });
+      toast('记忆关系设置已保存', 'ok');
+      await loadFeatureConfig();
+    } catch (err) {
+      toast('保存记忆关系设置失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function saveTriggersConfig() {
+  return withFeatureBusy('save-triggers', el.btnTriggersSave, async () => {
+    try {
+      await api('/api/features/config/triggers', {
+        method: 'PUT',
+        body: {
+          enabled: el.featTriggersEnabled.checked,
+          maxThreads: featureInt(el.featTriggersMaxThreads, 50, 1, 10000),
+          maxEventsPerThread: featureInt(el.featTriggersMaxEvents, 200, 1, 100000),
+          allowSlowPath: el.featTriggersAllowSlow.checked,
+        },
+      });
+      toast('订阅与触发设置已保存', 'ok');
+      await loadFeatureConfig();
+    } catch (err) {
+      toast('保存订阅与触发设置失败：' + err.message, 'error');
+    }
+  });
+}
+
+// --- S10 dreaming ---
+
+async function loadDreamProposals() {
+  try {
+    const data = await api('/api/dream/proposals?status=all');
+    renderDreamProposals(asArray(data, 'proposals'));
+  } catch (err) {
+    toast('加载整理提案失败：' + err.message, 'error');
+  }
+}
+
+function renderDreamProposals(proposals) {
+  const list = Array.isArray(proposals) ? proposals : [];
+  el.dreamProposalsCount.textContent = String(list.length);
+  if (!list.length) {
+    el.dreamProposalsList.innerHTML = '<div class="empty-box">暂无整理提案，点击“立即整理”生成建议</div>';
+    return;
+  }
+  el.dreamProposalsList.innerHTML = list.map((p) => {
+    const id = String(p?.id ?? '');
+    const status = String(p?.status ?? 'pending');
+    const type = String(p?.type ?? '');
+    const parsedIds = parseMaybeJson(p?.memoryIds);
+    const memoryIds = Array.isArray(p?.memoryIds) ? p.memoryIds : (Array.isArray(parsedIds) ? parsedIds : []);
+    const confidence = Number(p?.confidence);
+    const actions = status === 'pending'
+      ? `<div class="feature-item-actions">
+          <button class="primary-btn" type="button" data-action="apply-proposal" data-id="${esc(id)}">应用</button>
+          <button class="mini-danger" type="button" data-action="reject-proposal" data-id="${esc(id)}">拒绝</button>
+        </div>`
+      : '';
+    return `<article class="feature-item${status === 'pending' ? ' feature-item-pending' : ''}" role="listitem" data-id="${esc(id)}">
+      <div class="feature-item-top">
+        <span class="kind-badge">${esc(DREAM_TYPE_LABELS[type] || type || '提案')}</span>
+        <span class="feature-item-title">${esc(p?.title || '未命名提案')}</span>
+        <span class="source-badge">${esc(status)}</span>
+        ${Number.isFinite(confidence) ? `<span class="source-badge">置信度 ${esc(confidence.toFixed(2))}</span>` : ''}
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(p?.createdAt))}</span>
+      </div>
+      ${p?.content ? `<div class="feature-item-body">${esc(p.content)}</div>` : ''}
+      ${p?.reason ? `<div class="feature-item-meta"><span>理由：${esc(p.reason)}</span></div>` : ''}
+      ${memoryIds.length ? `<div class="feature-item-meta"><span>关联记忆：${memoryIds.map((mid) => `<code>${esc(mid)}</code>`).join('、')}</span></div>` : ''}
+      ${p?.relation ? `<div class="feature-item-meta"><span>关系：${esc(RELATION_LABELS[p.relation] || p.relation)}</span></div>` : ''}
+      ${actions}
+    </article>`;
+  }).join('');
+}
+
+async function runDreamingNow() {
+  return withFeatureBusy('run-dreaming', el.btnDreamingRun, async () => {
+    setFeatureResult(el.dreamResult, '正在整理最近的会话与记忆，请稍候…', 'pending');
+    try {
+      const data = await api('/api/dream', { method: 'POST', body: {} });
+      const proposals = asArray(data, 'proposals');
+      const examined = data?.examined || {};
+      const lines = [
+        `整理完成：检查了 ${Number(examined.sessions ?? 0)} 个会话、${Number(examined.messages ?? 0)} 条消息、${Number(examined.memories ?? 0)} 条记忆`,
+        `生成 ${proposals.length} 条待确认提案（不会自动修改记忆）`,
+      ];
+      if (data?.parseError) lines.push(`模型输出解析警告：${data.parseError}`);
+      setFeatureResult(el.dreamResult, lines.join('\n'), data?.parseError ? 'pending' : '');
+      toast(`离线整理完成，生成 ${proposals.length} 条提案`, data?.parseError ? '' : 'ok');
+      await loadDreamProposals();
+    } catch (err) {
+      setFeatureResult(el.dreamResult, `整理失败：${err.message}`, 'error');
+      toast('离线整理失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function applyDreamProposal(id, btn) {
+  return withFeatureBusy(`dream-${id}`, btn, async () => {
+    try {
+      const data = await api(`/api/dream/proposals/${encodeURIComponent(id)}/apply`, { method: 'POST', body: {} });
+      if (data && data.ok === false) throw new Error(data.error || '应用失败');
+      toast('提案已应用', 'ok');
+      await loadDreamProposals();
+    } catch (err) {
+      toast('应用提案失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function rejectDreamProposal(id, btn) {
+  return withFeatureBusy(`dream-${id}`, btn, async () => {
+    try {
+      const data = await api(`/api/dream/proposals/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        body: { reason: '用户拒绝' },
+      });
+      if (data && data.ok === false) throw new Error(data.error || '拒绝失败');
+      toast('提案已拒绝', 'ok');
+      await loadDreamProposals();
+    } catch (err) {
+      toast('拒绝提案失败：' + err.message, 'error');
+    }
+  });
+}
+
+// --- S4 proactive ---
+
+async function loadProactiveSuggestions() {
+  try {
+    const data = await api('/api/proactive/suggestions?status=all');
+    renderProactiveSuggestions(asArray(data, 'suggestions'));
+  } catch (err) {
+    toast('加载主动建议失败：' + err.message, 'error');
+  }
+}
+
+function renderProactiveSuggestions(suggestions) {
+  const list = Array.isArray(suggestions) ? suggestions : [];
+  el.proactiveSuggestionsCount.textContent = String(list.length);
+  if (!list.length) {
+    el.proactiveSuggestionsList.innerHTML = '<div class="empty-box">暂无主动建议，点击“立即扫描”生成建议</div>';
+    return;
+  }
+  el.proactiveSuggestionsList.innerHTML = list.map((s) => {
+    const id = String(s?.id ?? '');
+    const status = String(s?.status ?? 'pending');
+    const confidence = Number(s?.confidence);
+    const confidenceText = Number.isFinite(confidence)
+      ? `${Math.round(Math.max(0, Math.min(1, confidence)) * 100)}%`
+      : '';
+    const rationale = s?.rationale ?? s?.reason ?? s?.conflictReason ?? '';
+    const tags = Array.isArray(s?.tags) ? s.tags : [];
+    const actionable = status !== 'active' && status !== 'rejected' && status !== 'closed';
+    const actions = actionable
+      ? `<div class="feature-item-actions">
+          <button class="primary-btn" type="button" data-action="confirm-suggestion" data-id="${esc(id)}">确认写入记忆</button>
+          <button class="mini-danger" type="button" data-action="reject-suggestion" data-id="${esc(id)}">拒绝</button>
+        </div>`
+      : '';
+    return `<article class="feature-item${actionable ? ' feature-item-pending' : ''}" role="listitem" data-id="${esc(id)}">
+      <div class="feature-item-top">
+        <span class="kind-badge">${esc(KIND_LABELS[s?.kind] || s?.kind || '洞察')}</span>
+        <span class="source-badge">${esc(status)}</span>
+        ${confidenceText ? `<span class="source-badge">置信度 ${esc(confidenceText)}</span>` : ''}
+        ${s?.source ? `<span class="source-badge">来源 ${esc(s.source)}</span>` : ''}
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(s?.createdAt || s?.updatedAt))}</span>
+      </div>
+      <div class="feature-item-body">${esc(s?.content || '')}</div>
+      ${rationale ? `<div class="feature-item-meta"><span>理由：${esc(rationale)}</span></div>` : ''}
+      ${tags.length ? `<div class="feature-item-meta"><span>标签：${tags.map((t) => `<span class="memory-tag">#${esc(t)}</span>`).join(' ')}</span></div>` : ''}
+      ${actions}
+    </article>`;
+  }).join('');
+}
+
+async function runProactiveNow() {
+  return withFeatureBusy('run-proactive', el.btnProactiveRun, async () => {
+    setFeatureResult(el.proactiveResult, '正在扫描最近的上下文，请稍候…', 'pending');
+    try {
+      const data = await api('/api/proactive/run', { method: 'POST', body: {} });
+      const produced = asArray(data, 'produced');
+      const skipped = asArray(data, 'skipped');
+      const candidates = asArray(data, 'candidates');
+      const examined = data?.examined || {};
+      const lines = [
+        `扫描完成：检查了 ${Number(examined.sessions ?? 0)} 个会话、${Number(examined.messages ?? 0)} 条消息、${Number(examined.memories ?? 0)} 条记忆`,
+        `新增 ${produced.length} 条待确认建议，跳过 ${skipped.length} 条，候选 ${candidates.length} 条`,
+      ];
+      setFeatureResult(el.proactiveResult, lines.join('\n'), '');
+      toast(`主动扫描完成，新增 ${produced.length} 条建议`, 'ok');
+      await loadProactiveSuggestions();
+    } catch (err) {
+      setFeatureResult(el.proactiveResult, `扫描失败：${err.message}`, 'error');
+      toast('主动扫描失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function confirmProactiveSuggestion(id, btn) {
+  return withFeatureBusy(`proactive-${id}`, btn, async () => {
+    try {
+      const data = await api(`/api/proactive/suggestions/${encodeURIComponent(id)}/confirm`, { method: 'POST', body: {} });
+      if (data && data.ok === false) throw new Error(data.error || '确认失败');
+      toast('建议已确认并写入记忆', 'ok');
+      await loadProactiveSuggestions();
+    } catch (err) {
+      toast('确认建议失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function rejectProactiveSuggestion(id, btn) {
+  return withFeatureBusy(`proactive-${id}`, btn, async () => {
+    try {
+      const data = await api(`/api/proactive/suggestions/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        body: { reason: '用户拒绝' },
+      });
+      if (data && data.ok === false) throw new Error(data.error || '拒绝失败');
+      toast('建议已拒绝', 'ok');
+      await loadProactiveSuggestions();
+    } catch (err) {
+      toast('拒绝建议失败：' + err.message, 'error');
+    }
+  });
+}
+
+// --- S13 memory relations ---
+
+function memoryLabel(m) {
+  const raw = String(m?.content ?? '').replace(/\s+/g, ' ').trim();
+  const snippet = raw.length > 48 ? raw.slice(0, 48) + '…' : raw;
+  return `[${KIND_LABELS[m?.kind] || m?.kind || '记忆'}] ${snippet || m?.id || ''}`;
+}
+
+function renderRelationMemoryOptions() {
+  const memories = Array.isArray(state.featureMemories) ? state.featureMemories : [];
+  const current = el.relationsMemorySelect.value;
+  el.relationsMemorySelect.innerHTML = '<option value="">选择记忆…</option>' + memories.map((m) => {
+    const id = String(m?.id ?? '');
+    return `<option value="${esc(id)}">${esc(memoryLabel(m))} · ${esc(id)}</option>`;
+  }).join('');
+  if (current && memories.some((m) => String(m?.id ?? '') === current)) el.relationsMemorySelect.value = current;
+  if (el.relationsMemoryOptions) {
+    el.relationsMemoryOptions.innerHTML = memories.map((m) => {
+      const id = String(m?.id ?? '');
+      return `<option value="${esc(id)}">${esc(memoryLabel(m))}</option>`;
+    }).join('');
+  }
+}
+
+async function loadRelationMemories() {
+  try {
+    const data = await api('/api/memories?limit=100');
+    state.featureMemories = asArray(data, 'memories');
+    renderRelationMemoryOptions();
+  } catch (err) {
+    toast('加载记忆列表失败：' + err.message, 'error');
+  }
+}
+
+function renderMemoryLinks(links, id) {
+  const list = Array.isArray(links) ? links : [];
+  if (!list.length) {
+    el.relationsLinksList.innerHTML = `<div class="empty-box">记忆 <code>${esc(id)}</code> 暂无关系连接</div>`;
+    return;
+  }
+  el.relationsLinksList.innerHTML = list.map((l) => {
+    const relation = String(l?.relation ?? '');
+    const weight = Number(l?.weight);
+    const direction = l?.direction === 'in' ? '入向' : '出向';
+    const otherId = l?.otherId ?? (l?.direction === 'in' ? l?.fromId : l?.toId) ?? '';
+    return `<article class="feature-item" role="listitem">
+      <div class="feature-item-top">
+        <span class="kind-badge">${esc(RELATION_LABELS[relation] || relation || '关系')}</span>
+        <span class="source-badge">${esc(direction)}</span>
+        ${Number.isFinite(weight) ? `<span class="source-badge">权重 ${esc(weight.toFixed(2))}</span>` : ''}
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(l?.createdAt))}</span>
+      </div>
+      <div class="feature-item-meta"><span>对方记忆：<code>${esc(otherId)}</code></span></div>
+      ${l?.otherContent ? `<div class="feature-item-body">${esc(l.otherContent)}</div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+async function loadMemoryLinks() {
+  const id = el.relationsMemoryId.value.trim() || el.relationsMemorySelect.value;
+  if (!id) {
+    toast('请先选择或输入记忆 ID', 'error');
+    return;
+  }
+  el.relationsMemoryId.value = id;
+  try {
+    const data = await api(`/api/memories/${encodeURIComponent(id)}/links`);
+    const links = Array.isArray(data?.links) ? data.links : asArray(data, 'links');
+    renderMemoryLinks(links, id);
+  } catch (err) {
+    el.relationsLinksList.innerHTML = `<div class="empty-box">加载关系失败：${esc(err.message)}</div>`;
+    toast('加载记忆关系失败：' + err.message, 'error');
+  }
+}
+
+async function createMemoryLink() {
+  return withFeatureBusy('create-link', el.btnRelationsCreateLink, async () => {
+    const fromId = el.relationsMemoryId.value.trim() || el.relationsMemorySelect.value;
+    const toId = el.relationsLinkTarget.value.trim();
+    if (!fromId) { toast('请先选择或输入来源记忆 ID', 'error'); return; }
+    if (!toId) { toast('请输入目标记忆 ID', 'error'); return; }
+    if (fromId === toId) { toast('不能把记忆链接到自身', 'error'); return; }
+    try {
+      const data = await api(`/api/memories/${encodeURIComponent(fromId)}/links`, {
+        method: 'POST',
+        body: {
+          toId,
+          relation: el.relationsLinkRelation.value,
+          weight: featureFloat(el.relationsLinkWeight, 1, 0, 1),
+        },
+      });
+      if (data && data.ok === false) throw new Error(data.error || '创建失败');
+      toast('记忆关系已创建', 'ok');
+      el.relationsLinkTarget.value = '';
+      el.relationsMemoryId.value = fromId;
+      await loadMemoryLinks();
+    } catch (err) {
+      toast('创建记忆关系失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function evolveMemory() {
+  return withFeatureBusy('evolve-memory', el.btnRelationsEvolve, async () => {
+    const id = el.relationsMemoryId.value.trim() || el.relationsMemorySelect.value;
+    if (!id) { toast('请先选择或输入记忆 ID', 'error'); return; }
+    el.relationsMemoryId.value = id;
+    const content = el.relationsEvolveContent.value.trim();
+    try {
+      const data = await api(`/api/memories/${encodeURIComponent(id)}/evolve`, {
+        method: 'POST',
+        body: {
+          content: content || undefined,
+          kind: el.relationsEvolveKind.value,
+          relation: el.relationsEvolveRelation.value,
+          reason: el.relationsEvolveReason.value.trim(),
+        },
+      });
+      if (data && data.ok === false) throw new Error(data.error || '演化失败');
+      const newId = data?.newMemory?.id ?? data?.newId ?? data?.resultId ?? '';
+      toast(newId ? `记忆已演化为 ${newId}` : '记忆已演化', 'ok');
+      el.relationsEvolveContent.value = '';
+      el.relationsEvolveReason.value = '';
+      await loadRelationMemories();
+      await loadMemoryLinks();
+    } catch (err) {
+      toast('演化记忆失败：' + err.message, 'error');
+    }
+  });
+}
+
+// --- S2 threads / subscriptions / triggers ---
+
+function threadName(id) {
+  const found = (Array.isArray(state.featureThreads) ? state.featureThreads : [])
+    .find((t) => String(t?.id) === String(id));
+  return found?.name || String(id ?? '');
+}
+
+function renderThreads() {
+  const threads = Array.isArray(state.featureThreads) ? state.featureThreads : [];
+  el.threadsCount.textContent = String(threads.length);
+  if (!threads.length) {
+    el.threadsList.innerHTML = '<div class="empty-box">暂无线程，先创建一个线程</div>';
+    return;
+  }
+  el.threadsList.innerHTML = threads.map((t) => {
+    const id = String(t?.id ?? '');
+    return `<article class="feature-item" role="listitem" data-id="${esc(id)}">
+      <div class="feature-item-top">
+        <span class="kind-badge">线程</span>
+        <span class="feature-item-title">${esc(t?.name || '未命名线程')}</span>
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(t?.createdAt || t?.updatedAt))}</span>
+      </div>
+      ${t?.description ? `<div class="feature-item-body">${esc(t.description)}</div>` : ''}
+      <div class="feature-item-meta"><span>ID：<code>${esc(id)}</code></span></div>
+      <div class="feature-item-actions">
+        <button class="mini-danger" type="button" data-action="delete-thread" data-id="${esc(id)}">${svgIcon('trash')}删除线程</button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function fillThreadSelect(select, placeholder) {
+  if (!select) return;
+  const threads = Array.isArray(state.featureThreads) ? state.featureThreads : [];
+  const prev = select.value;
+  select.innerHTML = `<option value="">${esc(placeholder)}</option>` + threads.map((t) => {
+    const id = String(t?.id ?? '');
+    return `<option value="${esc(id)}">${esc(t?.name || id)}</option>`;
+  }).join('');
+  if (prev && threads.some((t) => String(t?.id) === prev)) select.value = prev;
+}
+
+function renderThreadSelects() {
+  fillThreadSelect(el.subscriptionThread, '选择线程…');
+  fillThreadSelect(el.triggerThread, '选择线程…');
+  fillThreadSelect(el.eventThread, '选择线程…');
+  if (!el.eventThread.value && Array.isArray(state.featureThreads) && state.featureThreads.length) {
+    el.eventThread.value = String(state.featureThreads[0]?.id ?? '');
+  }
+}
+
+function renderSubscriptions() {
+  const subs = Array.isArray(state.featureSubscriptions) ? state.featureSubscriptions : [];
+  el.subscriptionsCount.textContent = String(subs.length);
+  if (!subs.length) {
+    el.subscriptionsList.innerHTML = '<div class="empty-box">暂无订阅</div>';
+    return;
+  }
+  const modeLabels = { fast: 'fast 快路径', slow: 'slow 慢路径', both: 'both 双路径' };
+  el.subscriptionsList.innerHTML = subs.map((s) => {
+    const id = String(s?.id ?? '');
+    const tid = String(s?.threadId ?? '');
+    const enabled = s?.enabled === false || s?.enabled === 0 ? '已停用' : '已启用';
+    const filter = s?.filter;
+    return `<article class="feature-item" role="listitem" data-id="${esc(id)}">
+      <div class="feature-item-top">
+        <span class="kind-badge">订阅</span>
+        <span class="feature-item-title">${esc(threadName(tid))}</span>
+        <span class="source-badge">${esc(modeLabels[s?.mode] || s?.mode || 'fast 快路径')}</span>
+        <span class="source-badge">${enabled}</span>
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(s?.createdAt))}</span>
+      </div>
+      <div class="feature-item-meta">
+        <span>ID：<code>${esc(id)}</code></span>
+        <span>线程：<code>${esc(tid)}</code></span>
+        ${s?.sessionId ? `<span>会话：<code>${esc(s.sessionId)}</code></span>` : ''}
+      </div>
+      ${filter != null ? `<div class="feature-item-body">过滤条件：${esc(prettyJson(filter))}</div>` : ''}
+      <div class="feature-item-actions">
+        <button class="mini-danger" type="button" data-action="delete-subscription" data-id="${esc(id)}">${svgIcon('trash')}删除订阅</button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function renderTriggers() {
+  const triggers = Array.isArray(state.featureTriggers) ? state.featureTriggers : [];
+  el.triggersCount.textContent = String(triggers.length);
+  if (!triggers.length) {
+    el.triggersList.innerHTML = '<div class="empty-box">暂无触发器</div>';
+    return;
+  }
+  const actionLabels = { notify: 'notify 通知', run_agent: 'run_agent 运行代理' };
+  el.triggersList.innerHTML = triggers.map((t) => {
+    const id = String(t?.id ?? '');
+    const tid = String(t?.threadId ?? '');
+    const enabled = t?.enabled === false || t?.enabled === 0 ? '已停用' : '已启用';
+    const pattern = t?.pattern;
+    return `<article class="feature-item" role="listitem" data-id="${esc(id)}">
+      <div class="feature-item-top">
+        <span class="kind-badge">触发器</span>
+        <span class="feature-item-title">${esc(t?.name || '未命名触发器')}</span>
+        <span class="source-badge">${esc(t?.eventType || 'message')}</span>
+        <span class="source-badge">${esc(actionLabels[t?.action] || t?.action || 'notify')}</span>
+        <span class="source-badge">${enabled}</span>
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(t?.createdAt))}</span>
+      </div>
+      <div class="feature-item-meta">
+        <span>ID：<code>${esc(id)}</code></span>
+        <span>线程：${esc(threadName(tid))}</span>
+        <span>线程 ID：<code>${esc(tid)}</code></span>
+        ${t?.lastFiredAt ? `<span>上次触发：${esc(formatTime(t.lastFiredAt))}</span>` : ''}
+      </div>
+      ${pattern != null ? `<div class="feature-item-body">匹配模式：${esc(prettyJson(pattern))}</div>` : ''}
+      ${t?.prompt ? `<div class="feature-item-body">提示词：${esc(t.prompt)}</div>` : ''}
+      <div class="feature-item-actions">
+        <button class="mini-danger" type="button" data-action="delete-trigger" data-id="${esc(id)}">${svgIcon('trash')}删除触发器</button>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+function renderThreadEvents() {
+  const events = Array.isArray(state.featureEvents) ? state.featureEvents : [];
+  if (!events.length) {
+    el.threadEventsList.innerHTML = '<div class="empty-box">暂无事件</div>';
+    return;
+  }
+  el.threadEventsList.innerHTML = events.map((ev) => {
+    const payload = ev?.payload;
+    return `<article class="feature-item" role="listitem">
+      <div class="feature-item-top">
+        <span class="kind-badge">${esc(ev?.type || 'message')}</span>
+        ${ev?.source ? `<span class="source-badge">${esc(ev.source)}</span>` : ''}
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(ev?.createdAt))}</span>
+      </div>
+      ${ev?.id ? `<div class="feature-item-meta"><span>事件 ID：<code>${esc(ev.id)}</code></span></div>` : ''}
+      ${payload != null ? `<div class="feature-item-body">${esc(prettyJson(payload))}</div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+function renderDispatches() {
+  const list = Array.isArray(state.featureDispatches) ? state.featureDispatches : [];
+  if (!list.length) {
+    el.triggersDispatchesList.innerHTML = '<div class="empty-box">暂无派发记录</div>';
+    return;
+  }
+  el.triggersDispatchesList.innerHTML = list.map((d) => {
+    const detail = typeof d?.detail === 'string' ? d.detail : prettyJson(d?.detail);
+    return `<article class="feature-item" role="listitem">
+      <div class="feature-item-top">
+        <span class="kind-badge">${esc(d?.path || 'dispatch')}</span>
+        <span class="source-badge">${esc(d?.status || 'unknown')}</span>
+        <span class="memory-time">${svgIcon('clock')}${esc(formatTime(d?.createdAt))}</span>
+      </div>
+      <div class="feature-item-meta">
+        ${d?.id ? `<span>ID：<code>${esc(d.id)}</code></span>` : ''}
+        ${d?.threadId ? `<span>线程：${esc(threadName(d.threadId))}</span>` : ''}
+        ${d?.triggerId ? `<span>触发器：<code>${esc(d.triggerId)}</code></span>` : ''}
+        ${d?.eventId ? `<span>事件：<code>${esc(d.eventId)}</code></span>` : ''}
+        ${d?.finishedAt ? `<span>完成：${esc(formatTime(d.finishedAt))}</span>` : ''}
+      </div>
+      ${detail ? `<div class="feature-item-body">${esc(detail)}</div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+async function loadThreadEvents(threadIdArg) {
+  const threads = Array.isArray(state.featureThreads) ? state.featureThreads : [];
+  const threadId = threadIdArg || el.eventThread.value || (threads[0] ? String(threads[0].id ?? '') : '');
+  if (!threadId) {
+    state.featureEvents = [];
+    state.featureEventsThreadId = null;
+    renderThreadEvents();
+    return;
+  }
+  try {
+    const data = await api(`/api/threads/${encodeURIComponent(threadId)}/events?limit=50`);
+    state.featureEvents = asArray(data, 'events');
+    state.featureEventsThreadId = threadId;
+    renderThreadEvents();
+  } catch (err) {
+    toast('加载线程事件失败：' + err.message, 'error');
+  }
+}
+
+async function loadDispatches() {
+  try {
+    const data = await api('/api/triggers/dispatches?limit=50');
+    state.featureDispatches = asArray(data, 'dispatches');
+    renderDispatches();
+  } catch (err) {
+    toast('加载派发明细失败：' + err.message, 'error');
+  }
+}
+
+async function loadTriggersData() {
+  try {
+    const [threadsRes, subsRes, triggersRes, dispRes] = await Promise.all([
+      api('/api/threads'),
+      api('/api/subscriptions'),
+      api('/api/triggers'),
+      api('/api/triggers/dispatches?limit=50'),
+    ]);
+    state.featureThreads = asArray(threadsRes, 'threads');
+    state.featureSubscriptions = asArray(subsRes, 'subscriptions');
+    state.featureTriggers = asArray(triggersRes, 'triggers');
+    state.featureDispatches = asArray(dispRes, 'dispatches');
+    renderThreads();
+    renderThreadSelects();
+    renderSubscriptions();
+    renderTriggers();
+    renderDispatches();
+    await loadThreadEvents();
+  } catch (err) {
+    toast('加载订阅与触发失败：' + err.message, 'error');
+  }
+}
+
+async function createThread() {
+  return withFeatureBusy('create-thread', el.btnThreadCreate, async () => {
+    const name = el.threadName.value.trim();
+    if (!name) { toast('请填写线程名称', 'error'); return; }
+    try {
+      await api('/api/threads', { method: 'POST', body: { name, description: el.threadDescription.value.trim() } });
+      el.threadName.value = '';
+      el.threadDescription.value = '';
+      toast('线程已创建', 'ok');
+      await loadTriggersData();
+    } catch (err) {
+      toast('创建线程失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function createSubscription() {
+  return withFeatureBusy('create-subscription', el.btnSubscriptionCreate, async () => {
+    const threadId = el.subscriptionThread.value;
+    if (!threadId) { toast('请选择订阅所属线程', 'error'); return; }
+    let filter;
+    try {
+      filter = parseFeatureJson(el.subscriptionFilter.value, '过滤条件');
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+    try {
+      await api('/api/subscriptions', {
+        method: 'POST',
+        body: {
+          threadId,
+          sessionId: el.subscriptionSession.value.trim() || null,
+          mode: el.subscriptionMode.value,
+          filter,
+          enabled: el.subscriptionEnabled.checked,
+        },
+      });
+      el.subscriptionFilter.value = '';
+      el.subscriptionSession.value = '';
+      toast('订阅已创建', 'ok');
+      await loadTriggersData();
+    } catch (err) {
+      toast('创建订阅失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function createTrigger() {
+  return withFeatureBusy('create-trigger', el.btnTriggerCreate, async () => {
+    const threadId = el.triggerThread.value;
+    if (!threadId) { toast('请选择触发器所属线程', 'error'); return; }
+    const name = el.triggerName.value.trim();
+    if (!name) { toast('请填写触发器名称', 'error'); return; }
+    let pattern;
+    try {
+      pattern = parseFeatureJson(el.triggerPattern.value, '匹配模式');
+    } catch (err) {
+      toast(err.message, 'error');
+      return;
+    }
+    try {
+      await api('/api/triggers', {
+        method: 'POST',
+        body: {
+          threadId,
+          name,
+          eventType: el.triggerEventType.value.trim() || 'message',
+          pattern,
+          action: el.triggerAction.value,
+          prompt: el.triggerPrompt.value.trim(),
+          enabled: el.triggerEnabled.checked,
+        },
+      });
+      el.triggerName.value = '';
+      el.triggerPattern.value = '';
+      el.triggerPrompt.value = '';
+      toast('触发器已创建', 'ok');
+      await loadTriggersData();
+    } catch (err) {
+      toast('创建触发器失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function deleteThread(id) {
+  const ok = await showDialog({
+    title: '删除线程',
+    description: '该线程及其订阅、触发器与事件都会一并删除，确认继续？',
+    confirmText: '删除',
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await api(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('线程已删除', 'ok');
+    await loadTriggersData();
+  } catch (err) {
+    toast('删除线程失败：' + err.message, 'error');
+  }
+}
+
+async function deleteSubscription(id) {
+  const ok = await showDialog({ title: '删除订阅', description: '删除后该订阅不再派发事件，确认继续？', confirmText: '删除', danger: true });
+  if (!ok) return;
+  try {
+    await api(`/api/subscriptions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('订阅已删除', 'ok');
+    await loadTriggersData();
+  } catch (err) {
+    toast('删除订阅失败：' + err.message, 'error');
+  }
+}
+
+async function deleteTrigger(id) {
+  const ok = await showDialog({ title: '删除触发器', description: '删除后该触发器不再匹配事件，确认继续？', confirmText: '删除', danger: true });
+  if (!ok) return;
+  try {
+    await api(`/api/triggers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    toast('触发器已删除', 'ok');
+    await loadTriggersData();
+  } catch (err) {
+    toast('删除触发器失败：' + err.message, 'error');
+  }
+}
+
+function dispatchSummary(d) {
+  if (!d || typeof d !== 'object') return String(d);
+  const parts = [];
+  if (d.path) parts.push(String(d.path));
+  if (d.status) parts.push(String(d.status));
+  if (d.triggerId) parts.push(`trigger=${d.triggerId}`);
+  else if (d.subscriptionId) parts.push(`subscription=${d.subscriptionId}`);
+  if (d.id) parts.push(`dispatch=${d.id}`);
+  return parts.join(' ') || 'dispatch';
+}
+
+async function sendTestEvent() {
+  return withFeatureBusy('send-event', el.btnEventSend, async () => {
+    const threadId = el.eventThread.value;
+    if (!threadId) {
+      setFeatureResult(el.eventResult, '请选择要发送事件的线程', 'error');
+      toast('请选择要发送事件的线程', 'error');
+      return;
+    }
+    let payload;
+    try {
+      payload = parseFeatureJson(el.eventPayload.value, '事件负载');
+    } catch (err) {
+      setFeatureResult(el.eventResult, err.message, 'error');
+      toast(err.message, 'error');
+      return;
+    }
+    if (payload == null) payload = {};
+    const type = el.eventType.value.trim() || 'message';
+    try {
+      const data = await api(`/api/threads/${encodeURIComponent(threadId)}/events`, {
+        method: 'POST',
+        body: { type, payload, source: 'web' },
+      });
+      const fast = asArray(data, 'fast');
+      const slow = asArray(data, 'slow');
+      const event = data?.event || {};
+      const lines = [
+        `事件已发送：${event.type || type}${event.id ? `（${event.id}）` : ''}`,
+        `快路径派发 ${fast.length} 条${fast.length ? '：' + fast.map(dispatchSummary).join('；') : ''}`,
+        `慢路径派发 ${slow.length} 条${slow.length ? '：' + slow.map(dispatchSummary).join('；') : ''}`,
+      ];
+      if (!fast.length && !slow.length) {
+        lines.push('未产生派发：请确认“启用订阅与触发”已开启，且该线程存在匹配的触发器或启用订阅。');
+      }
+      setFeatureResult(el.eventResult, lines.join('\n'), (!fast.length && !slow.length) ? 'pending' : '');
+      toast('测试事件已发送', 'ok');
+      await loadThreadEvents(threadId);
+      await loadDispatches();
+    } catch (err) {
+      setFeatureResult(el.eventResult, `发送事件失败：${err.message}`, 'error');
+      toast('发送事件失败：' + err.message, 'error');
+    }
+  });
+}
+
+async function loadFeaturesPanel() {
+  await Promise.all([
+    loadFeatureConfig(),
+    loadDreamProposals(),
+    loadProactiveSuggestions(),
+    loadRelationMemories(),
+    loadTriggersData(),
+  ]);
+}
+
 /* ----------------------------------------------------------- panel / UI */
 
 function setPanel(name) {
@@ -1940,14 +3004,17 @@ function setPanel(name) {
   el.panelMemory.hidden = name !== 'memory';
   el.panelTools.hidden = name !== 'tools';
   el.panelEmail.hidden = name !== 'email';
+  el.panelFeatures.hidden = name !== 'features';
   el.navChat.classList.toggle('is-active', name === 'chat');
   el.navMemory.classList.toggle('is-active', name === 'memory');
   el.navTools.classList.toggle('is-active', name === 'tools');
   el.navEmail.classList.toggle('is-active', name === 'email');
+  el.navFeatures.classList.toggle('is-active', name === 'features');
   updateHeader();
   if (name === 'memory') loadMemoryPanel();
   if (name === 'tools') loadToolsPanel();
   if (name === 'email') loadEmailPanel();
+  if (name === 'features') loadFeaturesPanel();
   if (name === 'chat') scrollToBottom();
 }
 
@@ -2019,7 +3086,7 @@ function bindEvents() {
   el.sidebarScrim.addEventListener('click', closeDrawer);
   el.btnToggleSidebar.addEventListener('click', toggleDrawer);
   el.btnOpenTools.addEventListener('click', () => setPanel('tools'));
-  for (const btn of [el.navChat, el.navMemory, el.navEmail, el.navTools]) {
+  for (const btn of [el.navChat, el.navMemory, el.navEmail, el.navTools, el.navFeatures]) {
     btn.addEventListener('click', () => setPanel(btn.dataset.panel));
   }
 
@@ -2186,6 +3253,71 @@ function bindEvents() {
     const index = Number(item.dataset.index);
     if (Number.isInteger(index)) openEmailMessage(index, item);
   });
+
+  // Features panel (S10 dreaming / S4 proactive / S13 relations / S2 threads & triggers)
+  el.btnFeaturesRefresh.addEventListener('click', loadFeaturesPanel);
+  el.btnDreamingSave.addEventListener('click', saveDreamingConfig);
+  el.btnDreamingRun.addEventListener('click', runDreamingNow);
+  el.btnDreamProposalsRefresh.addEventListener('click', loadDreamProposals);
+  el.dreamProposalsList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    const card = btn.closest('.feature-item');
+    const id = btn.dataset.id || card?.dataset.id;
+    if (!id) return;
+    if (btn.dataset.action === 'apply-proposal') applyDreamProposal(id, btn);
+    else if (btn.dataset.action === 'reject-proposal') rejectDreamProposal(id, btn);
+  });
+  el.btnProactiveSave.addEventListener('click', saveProactiveConfig);
+  el.btnProactiveRun.addEventListener('click', runProactiveNow);
+  el.btnProactiveRefresh.addEventListener('click', loadProactiveSuggestions);
+  el.proactiveSuggestionsList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action]');
+    if (!btn || btn.disabled) return;
+    const card = btn.closest('.feature-item');
+    const id = btn.dataset.id || card?.dataset.id;
+    if (!id) return;
+    if (btn.dataset.action === 'confirm-suggestion') confirmProactiveSuggestion(id, btn);
+    else if (btn.dataset.action === 'reject-suggestion') rejectProactiveSuggestion(id, btn);
+  });
+  el.btnRelationsSave.addEventListener('click', saveRelationsConfig);
+  el.btnRelationsRefresh.addEventListener('click', async () => {
+    await loadRelationMemories();
+    if (el.relationsMemoryId.value.trim() || el.relationsMemorySelect.value) await loadMemoryLinks();
+  });
+  el.relationsMemorySelect.addEventListener('change', () => {
+    el.relationsMemoryId.value = el.relationsMemorySelect.value;
+  });
+  el.btnRelationsLoadLinks.addEventListener('click', loadMemoryLinks);
+  el.relationsLinkForm.addEventListener('submit', (e) => { e.preventDefault(); createMemoryLink(); });
+  el.relationsEvolveForm.addEventListener('submit', (e) => { e.preventDefault(); evolveMemory(); });
+  el.btnTriggersSave.addEventListener('click', saveTriggersConfig);
+  el.btnTriggersRefresh.addEventListener('click', loadTriggersData);
+  el.threadCreateForm.addEventListener('submit', (e) => { e.preventDefault(); createThread(); });
+  el.threadsList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action="delete-thread"]');
+    if (!btn) return;
+    const id = btn.dataset.id || btn.closest('.feature-item')?.dataset.id;
+    if (id) deleteThread(id);
+  });
+  el.subscriptionCreateForm.addEventListener('submit', (e) => { e.preventDefault(); createSubscription(); });
+  el.subscriptionsList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action="delete-subscription"]');
+    if (!btn) return;
+    const id = btn.dataset.id || btn.closest('.feature-item')?.dataset.id;
+    if (id) deleteSubscription(id);
+  });
+  el.triggerCreateForm.addEventListener('submit', (e) => { e.preventDefault(); createTrigger(); });
+  el.triggersList.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-action="delete-trigger"]');
+    if (!btn) return;
+    const id = btn.dataset.id || btn.closest('.feature-item')?.dataset.id;
+    if (id) deleteTrigger(id);
+  });
+  el.threadEventForm.addEventListener('submit', (e) => { e.preventDefault(); sendTestEvent(); });
+  el.eventThread.addEventListener('change', () => loadThreadEvents(el.eventThread.value));
+  el.btnEventsRefresh.addEventListener('click', () => loadThreadEvents());
+  el.btnDispatchesRefresh.addEventListener('click', loadDispatches);
 
   // Guard against unhandled async errors
   window.addEventListener('unhandledrejection', (e) => {

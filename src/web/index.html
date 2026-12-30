@@ -85,6 +85,10 @@
             <svg class="icon"><use href="#i-brain"></use></svg>
             <span class="rail-tip">记忆</span>
           </button>
+          <button id="btn-nav-features" class="rail-btn" type="button" data-panel="features" title="智能功能" aria-label="智能功能">
+            <svg class="icon"><use href="#i-spark"></use></svg>
+            <span class="rail-tip">智能功能</span>
+          </button>
           <button id="btn-nav-email" class="rail-btn" type="button" data-panel="email" title="邮件" aria-label="邮件">
             <svg class="icon"><use href="#i-mail"></use></svg>
             <span class="rail-tip">邮件</span>
@@ -430,6 +434,314 @@
             </div>
 
             <div id="email-message-list" class="email-message-list" role="list"></div>
+          </div>
+        </section>
+
+        <!-- FEATURES PANEL -->
+        <section id="panel-features" class="panel panel-scroll" aria-label="智能功能" hidden>
+          <div class="panel-inner">
+            <div class="section-head">
+              <div>
+                <h2>智能功能</h2>
+                <p>离线整理、受控主动、记忆关系与订阅触发的配置和管理。</p>
+              </div>
+              <button id="btn-features-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新全部</button>
+            </div>
+
+            <!-- S10 Dreaming -->
+            <section class="card feature-card" aria-labelledby="feature-dreaming-heading">
+              <div class="card-head"><svg class="icon"><use href="#i-brain"></use></svg><h3 id="feature-dreaming-heading">离线整理 Dreaming</h3></div>
+              <p class="feature-desc">在后台定期回顾最近的会话与长期记忆，只生成待确认的整理提案，不会自动改写记忆。</p>
+              <div class="form-row feature-config-row">
+                <label class="feature-check"><input id="feat-dreaming-enabled" type="checkbox"><span>启用离线整理</span></label>
+                <label class="feature-check"><input id="feat-dreaming-require-confirmation" type="checkbox" checked><span>应用提案前需要确认</span></label>
+              </div>
+              <div class="form-row feature-config-row">
+                <label class="field feature-field-num"><span>间隔（分钟）</span><input id="feat-dreaming-interval" type="number" min="1" max="10080" step="1" value="360"></label>
+                <label class="field feature-field-num"><span>最多会话数</span><input id="feat-dreaming-max-sessions" type="number" min="1" step="1" value="10"></label>
+                <label class="field feature-field-num"><span>最多记忆数</span><input id="feat-dreaming-max-memories" type="number" min="1" step="1" value="100"></label>
+                <label class="field feature-field-num"><span>最多提案数</span><input id="feat-dreaming-max-proposals" type="number" min="1" step="1" value="10"></label>
+              </div>
+              <div class="feature-actions">
+                <button id="btn-dreaming-save" class="primary-btn" type="button">保存整理设置</button>
+                <button id="btn-dreaming-run" class="ghost-btn" type="button"><svg class="icon"><use href="#i-spark"></use></svg>立即整理</button>
+              </div>
+              <div id="dream-result" class="feature-result" role="status" hidden></div>
+              <div class="section-head compact feature-subhead">
+                <h3>整理提案 <span id="dream-proposals-count" class="count-pill">0</span></h3>
+                <button id="btn-dream-proposals-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新提案</button>
+              </div>
+              <div id="dream-proposals-list" class="feature-list" role="list"></div>
+            </section>
+
+            <!-- S4 Proactive -->
+            <section class="card feature-card" aria-labelledby="feature-proactive-heading">
+              <div class="card-head"><svg class="icon"><use href="#i-spark"></use></svg><h3 id="feature-proactive-heading">受控主动 Proactive</h3></div>
+              <p class="feature-desc">定期扫描最近的上下文，只在置信度达到阈值时提出可执行的后续建议；建议会进入待确认队列，不会自动生效。</p>
+              <div class="form-row feature-config-row">
+                <label class="feature-check"><input id="feat-proactive-enabled" type="checkbox"><span>启用受控主动</span></label>
+              </div>
+              <div class="form-row feature-config-row">
+                <label class="field feature-field-num"><span>间隔（分钟）</span><input id="feat-proactive-interval" type="number" min="1" max="1440" step="1" value="5"></label>
+                <label class="field feature-field-num"><span>置信度阈值（0–1）</span><input id="feat-proactive-confidence" type="number" min="0" max="1" step="0.05" value="0.75"></label>
+                <label class="field feature-field-num"><span>最多候选数</span><input id="feat-proactive-max-candidates" type="number" min="1" max="20" step="1" value="5"></label>
+              </div>
+              <div class="feature-actions">
+                <button id="btn-proactive-save" class="primary-btn" type="button">保存主动设置</button>
+                <button id="btn-proactive-run" class="ghost-btn" type="button"><svg class="icon"><use href="#i-spark"></use></svg>立即扫描</button>
+              </div>
+              <div id="proactive-result" class="feature-result" role="status" hidden></div>
+              <div class="section-head compact feature-subhead">
+                <h3>主动建议 <span id="proactive-suggestions-count" class="count-pill">0</span></h3>
+                <button id="btn-proactive-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新建议</button>
+              </div>
+              <div id="proactive-suggestions-list" class="feature-list" role="list"></div>
+            </section>
+
+            <!-- S13 Memory relations -->
+            <section class="card feature-card" aria-labelledby="feature-relations-heading">
+              <div class="card-head"><svg class="icon"><use href="#i-brain"></use></svg><h3 id="feature-relations-heading">记忆关系（S13）</h3></div>
+              <p class="feature-desc">控制记忆之间的自动关联，并检查、创建或演化某条记忆的关系连接。</p>
+              <div class="form-row feature-config-row">
+                <label class="feature-check"><input id="feat-relations-enabled" type="checkbox" checked><span>启用记忆关系</span></label>
+                <label class="feature-check"><input id="feat-relations-autolink" type="checkbox" checked><span>写入记忆时自动关联相似项</span></label>
+                <label class="field feature-field-num"><span>最小关联权重（0–1）</span><input id="feat-relations-min-weight" type="number" min="0" max="1" step="0.05" value="0.55"></label>
+              </div>
+              <fieldset class="feature-fieldset">
+                <legend>允许的关系类型</legend>
+                <div class="feature-checks">
+                  <label class="feature-check"><input id="feat-relations-allowed-similar" type="checkbox" checked><span>相似 similar</span></label>
+                  <label class="feature-check"><input id="feat-relations-allowed-supports" type="checkbox" checked><span>支持 supports</span></label>
+                  <label class="feature-check"><input id="feat-relations-allowed-contradicts" type="checkbox" checked><span>矛盾 contradicts</span></label>
+                  <label class="feature-check"><input id="feat-relations-allowed-causes" type="checkbox" checked><span>因果 causes</span></label>
+                  <label class="feature-check"><input id="feat-relations-allowed-refines" type="checkbox" checked><span>细化 refines</span></label>
+                </div>
+              </fieldset>
+              <div class="feature-actions">
+                <button id="btn-relations-save" class="primary-btn" type="button">保存关系设置</button>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>关系检查器</h3>
+                <button id="btn-relations-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新记忆列表</button>
+              </div>
+              <div class="form-row feature-config-row">
+                <label class="field feature-field-wide"><span>选择记忆</span>
+                  <select id="relations-memory-select" aria-label="选择记忆"><option value="">选择记忆…</option></select>
+                </label>
+                <label class="field feature-field-wide"><span>或直接输入记忆 ID</span>
+                  <input id="relations-memory-id" type="text" list="relations-memory-options" placeholder="例如：mem_xxx" autocomplete="off">
+                </label>
+                <button id="btn-relations-load-links" class="ghost-btn" type="button"><svg class="icon"><use href="#i-search"></use></svg>加载关系</button>
+              </div>
+              <datalist id="relations-memory-options"></datalist>
+              <div id="relations-links-list" class="feature-list" role="list"></div>
+
+              <div class="feature-subcard">
+                <h4>新建关系</h4>
+                <form id="relations-link-form" class="feature-form">
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>目标记忆 ID</span>
+                      <input id="relations-link-target" type="text" list="relations-memory-options" placeholder="要链接到的记忆 ID" autocomplete="off" required>
+                    </label>
+                    <label class="field feature-field-num"><span>关系类型</span>
+                      <select id="relations-link-relation">
+                        <option value="similar">相似 similar</option>
+                        <option value="supports">支持 supports</option>
+                        <option value="contradicts">矛盾 contradicts</option>
+                        <option value="causes">因果 causes</option>
+                        <option value="refines">细化 refines</option>
+                      </select>
+                    </label>
+                    <label class="field feature-field-num"><span>权重（0–1）</span>
+                      <input id="relations-link-weight" type="number" min="0" max="1" step="0.05" value="1">
+                    </label>
+                    <button id="btn-relations-create-link" class="primary-btn" type="submit">创建关系</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="feature-subcard">
+                <h4>演化记忆</h4>
+                <p class="feature-desc">基于当前记忆生成一条新记忆并标记旧记忆被取代；内容留空则沿用原内容。</p>
+                <form id="relations-evolve-form" class="feature-form">
+                  <label class="field"><span>新内容（留空沿用原内容）</span>
+                    <textarea id="relations-evolve-content" rows="2" placeholder="演化后的记忆内容…"></textarea>
+                  </label>
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-num"><span>类型</span>
+                      <select id="relations-evolve-kind">
+                        <option value="fact">事实 fact</option>
+                        <option value="preference">偏好 preference</option>
+                        <option value="profile">档案 profile</option>
+                        <option value="event">事件 event</option>
+                        <option value="procedure">流程 procedure</option>
+                        <option value="insight">洞察 insight</option>
+                        <option value="document">文档 document</option>
+                      </select>
+                    </label>
+                    <label class="field feature-field-num"><span>与旧记忆的关系</span>
+                      <select id="relations-evolve-relation">
+                        <option value="refines">细化 refines</option>
+                        <option value="similar">相似 similar</option>
+                        <option value="supports">支持 supports</option>
+                        <option value="contradicts">矛盾 contradicts</option>
+                        <option value="causes">因果 causes</option>
+                      </select>
+                    </label>
+                    <label class="field feature-field-wide"><span>演化原因</span>
+                      <input id="relations-evolve-reason" type="text" placeholder="例如：补充了新的约束条件" autocomplete="off">
+                    </label>
+                  </div>
+                  <div class="feature-actions">
+                    <button id="btn-relations-evolve" class="primary-btn" type="submit">演化并生成新记忆</button>
+                  </div>
+                </form>
+              </div>
+            </section>
+
+            <!-- S2 Threads / Subscriptions / Triggers -->
+            <section class="card feature-card" aria-labelledby="feature-triggers-heading">
+              <div class="card-head"><svg class="icon"><use href="#i-tool"></use></svg><h3 id="feature-triggers-heading">订阅与触发（S2）</h3></div>
+              <p class="feature-desc">线程聚合事件；订阅按快/慢路径把线程事件交给处理逻辑；触发器按事件类型与模式决定通知或运行代理。</p>
+              <div class="form-row feature-config-row">
+                <label class="feature-check"><input id="feat-triggers-enabled" type="checkbox"><span>启用订阅与触发</span></label>
+                <label class="feature-check"><input id="feat-triggers-allow-slow" type="checkbox" checked><span>允许慢路径（运行代理）</span></label>
+              </div>
+              <div class="form-row feature-config-row">
+                <label class="field feature-field-num"><span>最多线程数</span><input id="feat-triggers-max-threads" type="number" min="1" step="1" value="50"></label>
+                <label class="field feature-field-num"><span>每线程最多事件</span><input id="feat-triggers-max-events" type="number" min="1" step="1" value="200"></label>
+              </div>
+              <div class="feature-actions">
+                <button id="btn-triggers-save" class="primary-btn" type="button">保存触发设置</button>
+                <button id="btn-triggers-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新线程与触发</button>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>线程 <span id="threads-count" class="count-pill">0</span></h3>
+              </div>
+              <div id="threads-list" class="feature-list" role="list"></div>
+              <div class="feature-subcard">
+                <h4>创建线程</h4>
+                <form id="thread-create-form" class="feature-form">
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>线程名称</span>
+                      <input id="thread-name" type="text" placeholder="例如：工作邮件" required autocomplete="off">
+                    </label>
+                    <label class="field feature-field-wide"><span>描述（可选）</span>
+                      <input id="thread-description" type="text" placeholder="这个线程关注什么事件" autocomplete="off">
+                    </label>
+                    <button id="btn-thread-create" class="primary-btn" type="submit">创建线程</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>订阅 <span id="subscriptions-count" class="count-pill">0</span></h3>
+              </div>
+              <div id="subscriptions-list" class="feature-list" role="list"></div>
+              <div class="feature-subcard">
+                <h4>创建订阅</h4>
+                <form id="subscription-create-form" class="feature-form">
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>所属线程</span>
+                      <select id="subscription-thread" required><option value="">选择线程…</option></select>
+                    </label>
+                    <label class="field feature-field-num"><span>路径模式</span>
+                      <select id="subscription-mode">
+                        <option value="fast">fast 快路径</option>
+                        <option value="slow">slow 慢路径</option>
+                        <option value="both">both 双路径</option>
+                      </select>
+                    </label>
+                    <label class="field feature-field-wide"><span>会话 ID（可选）</span>
+                      <input id="subscription-session" type="text" placeholder="留空不绑定会话" autocomplete="off">
+                    </label>
+                  </div>
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>过滤条件 JSON（可选）</span>
+                      <input id="subscription-filter" type="text" placeholder='例如：{"from":"boss@example.com"}' autocomplete="off">
+                    </label>
+                    <label class="feature-check"><input id="subscription-enabled" type="checkbox" checked><span>启用订阅</span></label>
+                    <button id="btn-subscription-create" class="primary-btn" type="submit">创建订阅</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>触发器 <span id="triggers-count" class="count-pill">0</span></h3>
+              </div>
+              <div id="triggers-list" class="feature-list" role="list"></div>
+              <div class="feature-subcard">
+                <h4>创建触发器</h4>
+                <form id="trigger-create-form" class="feature-form">
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>所属线程</span>
+                      <select id="trigger-thread" required><option value="">选择线程…</option></select>
+                    </label>
+                    <label class="field feature-field-wide"><span>名称</span>
+                      <input id="trigger-name" type="text" placeholder="例如：老板来信" required autocomplete="off">
+                    </label>
+                    <label class="field feature-field-num"><span>事件类型</span>
+                      <input id="trigger-event-type" type="text" value="message" placeholder="message 或 *" autocomplete="off">
+                    </label>
+                    <label class="field feature-field-num"><span>动作</span>
+                      <select id="trigger-action">
+                        <option value="notify">notify 通知</option>
+                        <option value="run_agent">run_agent 运行代理</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>匹配模式 JSON（可选）</span>
+                      <input id="trigger-pattern" type="text" placeholder='例如：{"from":"boss@example.com"}' autocomplete="off">
+                    </label>
+                    <label class="feature-check"><input id="trigger-enabled" type="checkbox" checked><span>启用触发器</span></label>
+                  </div>
+                  <label class="field"><span>代理提示词（run_agent 时使用）</span>
+                    <textarea id="trigger-prompt" rows="2" placeholder="支持 {{payload}} {{type}} {{thread}} {{source}}"></textarea>
+                  </label>
+                  <div class="feature-actions">
+                    <button id="btn-trigger-create" class="primary-btn" type="submit">创建触发器</button>
+                  </div>
+                </form>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>测试事件</h3>
+              </div>
+              <div class="feature-subcard">
+                <form id="thread-event-form" class="feature-form">
+                  <div class="form-row feature-config-row">
+                    <label class="field feature-field-wide"><span>目标线程</span>
+                      <select id="event-thread"><option value="">选择线程…</option></select>
+                    </label>
+                    <label class="field feature-field-num"><span>事件类型</span>
+                      <input id="event-type" type="text" value="message" placeholder="message" autocomplete="off">
+                    </label>
+                  </div>
+                  <label class="field"><span>事件负载 JSON（可选）</span>
+                    <textarea id="event-payload" rows="2" placeholder='例如：{"text":"hello","from":"boss@example.com"}'></textarea>
+                  </label>
+                  <div class="feature-actions">
+                    <button id="btn-event-send" class="primary-btn" type="submit">发送测试事件</button>
+                  </div>
+                </form>
+                <div id="event-result" class="feature-result" role="status" hidden></div>
+              </div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>最近事件</h3>
+                <button id="btn-events-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新事件</button>
+              </div>
+              <div id="thread-events-list" class="feature-list" role="list"></div>
+
+              <div class="section-head compact feature-subhead">
+                <h3>触发派发明细</h3>
+                <button id="btn-dispatches-refresh" class="ghost-btn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg>刷新派发</button>
+              </div>
+              <div id="triggers-dispatches-list" class="feature-list" role="list"></div>
+            </section>
           </div>
         </section>
       </main>

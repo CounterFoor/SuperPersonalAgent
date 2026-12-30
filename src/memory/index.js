@@ -12,13 +12,19 @@ import {
 
 const VALID_ROLES = new Set(['user', 'assistant', 'tool', 'system']);
 const VALID_KINDS = new Set(['fact', 'preference', 'profile', 'event', 'procedure', 'insight', 'document']);
-const VALID_STATUSES = new Set(['active', 'pending', 'rejected']);
+const VALID_STATUSES = new Set(['active', 'pending', 'rejected', 'closed']);
 const VALID_SESSION_ACCESS = new Set(['default', 'full']);
 const DEFAULT_HALF_LIFE_DAYS = 30;
 const DEFAULT_DEDUPE_THRESHOLD = 0.92;
 const DEFAULT_LINK_THRESHOLD = 0.55;
 const DEFAULT_CONFLICT_THRESHOLD = 0.78;
 const DEFAULT_DIMS = 384;
+export const VALID_RELATIONS = Object.freeze(['similar', 'supports', 'contradicts', 'causes', 'refines']);
+const VALID_RELATION_SET = new Set(VALID_RELATIONS);
+// Pre-S13 code/tests used the free-form relation 'related'. Keep accepting it as a
+// legacy special case (stored verbatim, no typed-link audit event); every other
+// relation outside VALID_RELATIONS is rejected.
+const LEGACY_RELATIONS = new Set(['related']);
 
 function nowIso() {
   return new Date().toISOString();
@@ -189,6 +195,22 @@ export class MemoryStore {
     const governance = mc.governance && typeof mc.governance === 'object' ? mc.governance : {};
     this.governanceMode = governance.mode === 'off' ? 'off' : 'proposal';
     this.conflictThreshold = clamp01(governance.conflictThreshold ?? DEFAULT_CONFLICT_THRESHOLD);
+    const relations = mc.relations && typeof mc.relations === 'object' ? mc.relations : {};
+    const allowedRelations = Array.isArray(relations.allowed)
+      ? [...new Set(relations.allowed
+        .map((r) => (typeof r === 'string' ? r.trim() : ''))
+        .filter((r) => VALID_RELATION_SET.has(r)))]
+      : [...VALID_RELATIONS];
+    this.relations = {
+      enabled: relations.enabled === undefined ? true : relations.enabled !== false,
+      autoLink: relations.autoLink === undefined ? true : relations.autoLink !== false,
+      defaultRelation: VALID_RELATION_SET.has(relations.defaultRelation) ? relations.defaultRelation : 'similar',
+      allowed: allowedRelations,
+      // When relations.minWeight is not configured, keep the legacy linkThreshold.
+      minWeight: relations.minWeight === undefined || relations.minWeight === null || !Number.isFinite(Number(relations.minWeight))
+        ? this.linkThreshold
+        : clamp01(relations.minWeight),
+    };
     this.dims = Math.max(8, toInt(this.config.embedding?.dims, DEFAULT_DIMS));
     this.db = null;
     this.ftsMode = null;
@@ -653,6 +675,7 @@ export class MemoryStore {
     scope = 'global',
     validFrom = null,
     validTo = null,
+    _skipAutoLink = false,
   } = {}) {
     this._ensureOpen();
     const text = typeof content === 'string' ? content.trim() : '';
@@ -711,16 +734,24 @@ export class MemoryStore {
       return rid;
     });
 
-    const candidates = this.db.prepare("SELECT * FROM memories WHERE id != ? AND supersededBy IS NULL AND status = 'active'").all(id);
-    const ranked = [];
-    for (const row of candidates) {
-      const ev = parseJson(row.embedding, null);
-      if (!Array.isArray(ev) || ev.length !== vec.length) continue;
-      const sim = cosine(vec, ev);
-      if (sim >= this.linkThreshold) ranked.push({ id: row.id, sim });
+    const relCfg = this.relations;
+    const autoRelation = st === 'active' && !_skipAutoLink && relCfg.enabled && relCfg.autoLink
+      && VALID_RELATION_SET.has(relCfg.defaultRelation)
+      && relCfg.allowed.includes(relCfg.defaultRelation)
+      ? relCfg.defaultRelation
+      : null;
+    if (autoRelation) {
+      const candidates = this.db.prepare("SELECT * FROM memories WHERE id != ? AND supersededBy IS NULL AND status = 'active'").all(id);
+      const ranked = [];
+      for (const row of candidates) {
+        const ev = parseJson(row.embedding, null);
+        if (!Array.isArray(ev) || ev.length !== vec.length) continue;
+        const sim = cosine(vec, ev);
+        if (sim >= relCfg.minWeight) ranked.push({ id: row.id, sim });
+      }
+      ranked.sort((a, b) => b.sim - a.sim || a.id.localeCompare(b.id));
+      for (const c of ranked.slice(0, 3)) this.linkMemories(id, c.id, autoRelation, c.sim);
     }
-    ranked.sort((a, b) => b.sim - a.sim || a.id.localeCompare(b.id));
-    for (const c of ranked.slice(0, 3)) this.linkMemories(id, c.id, 'similar', c.sim);
 
     return { id, action: 'added', memory: this.getMemory(id) };
   }
@@ -871,10 +902,13 @@ export class MemoryStore {
     return this.getMemory(id);
   }
 
-  getMemory(id) {
+  getMemory(id, { includeLinks = false } = {}) {
     this._ensureOpen();
     const row = this.db.prepare('SELECT * FROM memories WHERE id = ?').get(id);
-    return row ? this._mapMemory(row) : null;
+    if (!row) return null;
+    const memory = this._mapMemory(row);
+    if (includeLinks) memory.links = this.listMemoryLinks(id);
+    return memory;
   }
 
   updateMemory(id, patch = {}) {
@@ -1240,25 +1274,119 @@ export class MemoryStore {
     this._ensureOpen();
     if (fromId === toId || !this.getMemory(fromId) || !this.getMemory(toId)) return false;
     const rel = typeof relation === 'string' && relation.trim() ? relation.trim() : 'similar';
+    const typed = VALID_RELATION_SET.has(rel);
+    if (!typed && !LEGACY_RELATIONS.has(rel)) return false;
     const w = Number.isFinite(Number(weight)) ? Number(weight) : 1;
-    this.db.prepare(`INSERT INTO memory_links (fromId, toId, relation, weight, createdAt) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(fromId, toId, relation) DO UPDATE SET weight = excluded.weight`)
-      .run(fromId, toId, rel, w, nowIso());
+    this._tx(() => {
+      this.db.prepare(`INSERT INTO memory_links (fromId, toId, relation, weight, createdAt) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(fromId, toId, relation) DO UPDATE SET weight = excluded.weight`)
+        .run(fromId, toId, rel, w, nowIso());
+      // Legacy 'related' links remain audit-free so pre-S13 audit counts stay stable.
+      if (typed) this.audit({ type: 'memory_linked', data: { fromId, toId, relation: rel, weight: w } });
+    });
     return true;
   }
 
-  getLinkedMemories(id, { depth = 1, limit = 10 } = {}) {
+  unlinkMemories(fromId, toId, relation = null) {
+    this._ensureOpen();
+    if (typeof fromId !== 'string' || typeof toId !== 'string' || !fromId || !toId) return 0;
+    const rel = typeof relation === 'string' && relation.trim() ? relation.trim() : null;
+    const info = rel
+      ? this.db.prepare('DELETE FROM memory_links WHERE fromId = ? AND toId = ? AND relation = ?').run(fromId, toId, rel)
+      : this.db.prepare('DELETE FROM memory_links WHERE fromId = ? AND toId = ?').run(fromId, toId);
+    const count = Number(info.changes) || 0;
+    if (count > 0) {
+      this.audit({ type: 'memory_unlinked', data: { fromId, toId, relation: rel, count } });
+    }
+    return count;
+  }
+
+  listMemoryLinks(id) {
+    this._ensureOpen();
+    if (typeof id !== 'string' || !id) return [];
+    if (!this.db.prepare('SELECT id FROM memories WHERE id = ?').get(id)) return [];
+    const rows = this.db.prepare(`SELECT l.fromId, l.toId, l.relation, l.weight, l.createdAt, m.content AS otherContent
+      FROM memory_links l
+      JOIN memories m ON m.id = CASE WHEN l.fromId = ? THEN l.toId ELSE l.fromId END
+      WHERE l.fromId = ? OR l.toId = ?
+      ORDER BY l.createdAt ASC, l.fromId ASC, l.toId ASC, l.relation ASC`).all(id, id, id);
+    return rows.map((r) => {
+      const outgoing = r.fromId === id;
+      return {
+        fromId: r.fromId,
+        toId: r.toId,
+        relation: r.relation,
+        weight: Number(r.weight),
+        createdAt: r.createdAt,
+        direction: outgoing ? 'out' : 'in',
+        otherId: outgoing ? r.toId : r.fromId,
+        otherContent: r.otherContent,
+      };
+    });
+  }
+
+  async evolveMemory(id, {
+    content,
+    kind,
+    importance,
+    tags,
+    relation = 'refines',
+    reason = '',
+    reviewedBy = 'user',
+  } = {}) {
+    this._ensureOpen();
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    const text = content === undefined ? existing.content : (typeof content === 'string' ? content.trim() : '');
+    if (!text) return null;
+    const nextKind = VALID_KINDS.has(kind) ? kind : existing.kind;
+    const nextImportance = importance === undefined ? existing.importance : clamp01(importance);
+    const nextTags = normalizeTags([...(existing.tags || []), ...(Array.isArray(tags) ? tags : [])]);
+    const rel = typeof relation === 'string' && VALID_RELATION_SET.has(relation.trim())
+      ? relation.trim()
+      : 'refines';
+    const created = await this.addMemory({
+      content: text,
+      kind: nextKind,
+      importance: nextImportance,
+      source: 'evolve',
+      tags: nextTags,
+      dedupe: false,
+      status: 'active',
+      _skipAutoLink: true,
+    });
+    if (!created || !created.id) return null;
+    const newId = created.id;
+    const why = typeof reason === 'string' && reason.trim()
+      ? reason.trim().slice(0, 500)
+      : `evolved into ${newId}`;
+    this.updateMemory(id, { supersededBy: newId, supersededReason: why });
+    const reviewer = typeof reviewedBy === 'string' && reviewedBy.trim() ? reviewedBy.trim().slice(0, 80) : 'user';
+    this.db.prepare('UPDATE memories SET reviewedBy = ?, reviewedAt = ? WHERE id = ?').run(reviewer, nowIso(), newId);
+    this.linkMemories(newId, id, rel, 1);
+    this.audit({ type: 'memory_evolved', data: { oldId: id, newId, relation: rel, reason: why } });
+    return {
+      oldMemory: this.getMemory(id),
+      newMemory: this.getMemory(newId),
+      link: { fromId: newId, toId: id, relation: rel },
+    };
+  }
+
+  getLinkedMemories(id, { depth = 1, limit = 10, relation = null } = {}) {
     this._ensureOpen();
     if (!this.getMemory(id)) return [];
     const maxDepth = Math.max(1, toInt(depth, 1));
     const maxLimit = Math.max(0, toInt(limit, 10));
     if (!maxLimit) return [];
+    const relFilter = typeof relation === 'string' && relation.trim() ? relation.trim() : null;
     const adj = new Map();
     const addEdge = (from, to, relation, weight) => {
       if (!adj.has(from)) adj.set(from, []);
       adj.get(from).push({ to, relation, weight });
     };
-    const links = this.db.prepare('SELECT fromId, toId, relation, weight FROM memory_links').all();
+    const links = relFilter
+      ? this.db.prepare('SELECT fromId, toId, relation, weight FROM memory_links WHERE relation = ?').all(relFilter)
+      : this.db.prepare('SELECT fromId, toId, relation, weight FROM memory_links').all();
     for (const l of links) {
       addEdge(l.fromId, l.toId, l.relation, Number(l.weight) || 0);
       addEdge(l.toId, l.fromId, l.relation, Number(l.weight) || 0);

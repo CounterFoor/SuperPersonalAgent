@@ -21,7 +21,7 @@ import {
   loadConfig,
   resolveHome,
 } from '../config.js';
-import { MemoryStore } from '../memory/index.js';
+import { MemoryStore, VALID_RELATIONS } from '../memory/index.js';
 import { createEmbedder } from '../memory/embeddings.js';
 import { createProvider } from '../providers/index.js';
 import { ToolRegistry, createBuiltinTools } from '../tools/index.js';
@@ -38,7 +38,8 @@ import {
   closeAll as closeEmailClients,
 } from '../email/index.js';
 import { McpManager } from '../mcp/client.js';
-import { Agent, buildSystemPrompt } from '../core/agent.js';
+import { Agent, buildSystemPrompt, makeCompleter } from '../core/agent.js';
+import { TriggerEngine, triggersConfig, renderPrompt } from '../core/triggers.js';
 import { SkillStore } from '../skills/index.js';
 import {
   writeAudit,
@@ -240,6 +241,154 @@ function writeEmailAccountsConfig(home, accounts) {
   } catch (err) {
     try { fs.unlinkSync(tmp); } catch { /* ignore */ }
     throw err;
+  }
+}
+
+
+// --- P2 feature config (dreaming / proactive / relations / triggers) -------------
+const FEATURE_PATHS = {
+  dreaming: ['memory', 'dreaming'],
+  proactive: ['agent', 'proactive'],
+  relations: ['memory', 'relations'],
+  triggers: ['triggers'],
+};
+
+function readRawConfigFile(home) {
+  const file = configPath(home);
+  let parsed = {};
+  try {
+    const text = fs.readFileSync(file, 'utf8');
+    if (text.trim()) parsed = JSON.parse(text);
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+  return parsed;
+}
+
+function writeConfigSection(home, sectionPath, value) {
+  const file = configPath(home);
+  const parsed = readRawConfigFile(home);
+  let node = parsed;
+  for (let i = 0; i < sectionPath.length - 1; i += 1) {
+    const key = sectionPath[i];
+    if (!node[key] || typeof node[key] !== 'object' || Array.isArray(node[key])) node[key] = {};
+    node = node[key];
+  }
+  node[sectionPath[sectionPath.length - 1]] = value;
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(tmp, 0o600); } catch { /* best effort */ }
+    }
+    try {
+      fs.renameSync(tmp, file);
+    } catch (err) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES'].includes(err.code)) throw err;
+      fs.copyFileSync(tmp, file);
+      fs.unlinkSync(tmp);
+    }
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+function featureBool(value, field) {
+  if (typeof value === 'boolean') return value;
+  if (value === 'true' || value === 1) return true;
+  if (value === 'false' || value === 0) return false;
+  throw new HttpError(400, `${field} 必须是布尔值`);
+}
+
+function featureNumber(value, field, { min, max, integer = false } = {}) {
+  if (value === null || value === undefined || value === '' || typeof value === 'boolean' || typeof value === 'object') {
+    throw new HttpError(400, `${field} 必须是数字`);
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new HttpError(400, `${field} 必须是数字`);
+  let out = integer ? Math.round(n) : n;
+  if (min !== undefined) out = Math.max(min, out);
+  if (max !== undefined) out = Math.min(max, out);
+  return out;
+}
+
+/** Validate and merge a partial feature update over the current section. */
+function normalizeFeatureSection(feature, current, body) {
+  if (!Object.prototype.hasOwnProperty.call(FEATURE_PATHS, feature)) {
+    throw new HttpError(404, `未知的功能配置 "${feature}"`);
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+    throw new HttpError(400, '请求体必须是 JSON 对象');
+  }
+  const cur = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+  const out = { ...cur };
+  const has = (key) => Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
+  if (feature === 'dreaming') {
+    if (has('enabled')) out.enabled = featureBool(body.enabled, 'enabled');
+    if (has('intervalMs')) out.intervalMs = featureNumber(body.intervalMs, 'intervalMs', { min: 1000, max: 7 * 24 * 60 * 60 * 1000, integer: true });
+    if (has('idleAfterMs')) out.idleAfterMs = featureNumber(body.idleAfterMs, 'idleAfterMs', { min: 0, max: 7 * 24 * 60 * 60 * 1000, integer: true });
+    if (has('maxSessions')) out.maxSessions = featureNumber(body.maxSessions, 'maxSessions', { min: 1, max: 100, integer: true });
+    if (has('maxMessagesPerSession')) out.maxMessagesPerSession = featureNumber(body.maxMessagesPerSession, 'maxMessagesPerSession', { min: 1, max: 200, integer: true });
+    if (has('maxMemories')) out.maxMemories = featureNumber(body.maxMemories, 'maxMemories', { min: 1, max: 1000, integer: true });
+    if (has('maxProposals')) out.maxProposals = featureNumber(body.maxProposals, 'maxProposals', { min: 1, max: 50, integer: true });
+    if (has('requireConfirmation')) out.requireConfirmation = featureBool(body.requireConfirmation, 'requireConfirmation');
+    return out;
+  }
+  if (feature === 'proactive') {
+    if (has('enabled')) out.enabled = featureBool(body.enabled, 'enabled');
+    if (has('intervalMs')) out.intervalMs = featureNumber(body.intervalMs, 'intervalMs', { min: 30000, max: 24 * 60 * 60 * 1000, integer: true });
+    if (has('confidenceThreshold')) out.confidenceThreshold = featureNumber(body.confidenceThreshold, 'confidenceThreshold', { min: 0, max: 1 });
+    if (has('maxCandidates')) out.maxCandidates = featureNumber(body.maxCandidates, 'maxCandidates', { min: 1, max: 20, integer: true });
+    if (has('maxContextChars')) out.maxContextChars = featureNumber(body.maxContextChars, 'maxContextChars', { min: 500, max: 20000, integer: true });
+    if (has('requireConfirmation')) out.requireConfirmation = featureBool(body.requireConfirmation, 'requireConfirmation');
+    return out;
+  }
+  if (feature === 'relations') {
+    if (has('enabled')) out.enabled = featureBool(body.enabled, 'enabled');
+    if (has('autoLink')) out.autoLink = featureBool(body.autoLink, 'autoLink');
+    if (has('allowed')) {
+      if (!Array.isArray(body.allowed)) throw new HttpError(400, 'allowed 必须是关系类型数组');
+      const allowed = [];
+      for (const rel of body.allowed) {
+        if (typeof rel !== 'string' || !VALID_RELATIONS.includes(rel)) {
+          throw new HttpError(400, `allowed 包含不支持的关系类型：${String(rel)}`);
+        }
+        if (!allowed.includes(rel)) allowed.push(rel);
+      }
+      if (!allowed.length) throw new HttpError(400, 'allowed 至少需要一个关系类型');
+      out.allowed = allowed;
+    }
+    const allowedList = Array.isArray(out.allowed) ? out.allowed : VALID_RELATIONS;
+    if (has('defaultRelation') || !allowedList.includes(out.defaultRelation)) {
+      const candidate = has('defaultRelation') ? body.defaultRelation : null;
+      if (has('defaultRelation') && (typeof candidate !== 'string' || !VALID_RELATIONS.includes(candidate))) {
+        throw new HttpError(400, 'defaultRelation 不是支持的关系类型');
+      }
+      if (has('defaultRelation') && !allowedList.includes(candidate)) {
+        throw new HttpError(400, 'defaultRelation 必须在 allowed 之中');
+      }
+      out.defaultRelation = has('defaultRelation') ? candidate : allowedList[0];
+    }
+    if (has('minWeight')) out.minWeight = featureNumber(body.minWeight, 'minWeight', { min: 0, max: 1 });
+    return out;
+  }
+  // triggers
+  if (has('enabled')) out.enabled = featureBool(body.enabled, 'enabled');
+  if (has('maxThreads')) out.maxThreads = featureNumber(body.maxThreads, 'maxThreads', { min: 1, max: 1000, integer: true });
+  if (has('maxEventsPerThread')) out.maxEventsPerThread = featureNumber(body.maxEventsPerThread, 'maxEventsPerThread', { min: 1, max: 100000, integer: true });
+  if (has('allowSlowPath')) out.allowSlowPath = featureBool(body.allowSlowPath, 'allowSlowPath');
+  return out;
+}
+
+async function runEngineRoute(fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    const status = Number.isInteger(err?.status) && err.status >= 400 && err.status < 600 ? err.status : 400;
+    throw new HttpError(status, err?.message || String(err));
   }
 }
 
@@ -947,6 +1096,200 @@ export async function startServer(opts = {}) {
     return { run };
   }
 
+
+  // --- P2 features: dreaming / proactive engines, triggers, schedulers ----------
+  let dreamingModulePromise = null;
+  function loadDreamingModule() {
+    if (!dreamingModulePromise) {
+      dreamingModulePromise = import('../memory/dreaming.js').catch((err) => {
+        dreamingModulePromise = null;
+        throw err;
+      });
+    }
+    return dreamingModulePromise;
+  }
+  let proactiveModulePromise = null;
+  function loadProactiveModule() {
+    if (!proactiveModulePromise) {
+      proactiveModulePromise = import('../core/proactive.js').catch((err) => {
+        proactiveModulePromise = null;
+        throw err;
+      });
+    }
+    return proactiveModulePromise;
+  }
+
+  let triggerEngine = null;
+  function getTriggerEngine() {
+    if (!triggerEngine) {
+      triggerEngine = new TriggerEngine({
+        memory,
+        config,
+        onSlowPath: handleSlowPath,
+      });
+    }
+    return triggerEngine;
+  }
+
+  function resolveProviderOrHttpError() {
+    try {
+      return resolveProvider(config.provider);
+    } catch (err) {
+      if (err instanceof ConfigError) throw new HttpError(400, err.message);
+      throw err;
+    }
+  }
+
+  async function handleSlowPath({ trigger = null, subscription = null, event = null, thread = null } = {}) {
+    const fail = (message, extra = {}) => {
+      const text = redactSecrets(String(message || 'trigger failed')).slice(0, 500);
+      try {
+        writeAudit(memory, {
+          type: 'trigger_run_failed',
+          data: {
+            threadId: thread?.id ?? null,
+            triggerId: trigger?.id ?? null,
+            subscriptionId: subscription?.id ?? null,
+            eventId: event?.id ?? null,
+            error: text,
+            ...extra,
+          },
+        });
+      } catch { /* audit is best effort */ }
+      return new Error(text);
+    };
+    if (closing) throw fail('服务正在关闭');
+    if (!config.triggers?.enabled) throw fail('触发器未启用');
+    if (!triggersConfig(config).allowSlowPath) throw fail('慢路径已禁用');
+    let provider;
+    try {
+      provider = resolveProvider(config.provider);
+    } catch (err) {
+      throw fail(`模型提供方不可用：${err?.message || err}`);
+    }
+    const template = typeof trigger?.prompt === 'string' && trigger.prompt.trim()
+      ? trigger.prompt
+      : '请处理以下触发事件并给出结论。\n线程：{{thread}}\n事件类型：{{type}}\n来源：{{source}}\n事件数据：{{payload}}';
+    const input = renderPrompt(template, { thread, event, trigger });
+    const label = trigger?.name || thread?.name || '事件';
+    const title = `触发：${String(label).slice(0, 100)}`;
+    const session = memory.createSession({ title, model: provider.model || '' });
+    try {
+      writeAudit(memory, {
+        type: 'session_created',
+        sessionId: session.id,
+        data: { sessionId: session.id, title: session.title ?? title, model: session.model ?? provider.model ?? null, access: session.access, source: 'trigger' },
+      });
+    } catch { /* ignore */ }
+    const run = createRun({
+      sessionId: session.id,
+      providerName: provider.name || config.provider,
+      kind: 'trigger',
+      inputChars: input.length,
+    });
+    try {
+      const agent = new Agent({
+        memory,
+        provider,
+        registry,
+        skills,
+        config,
+        workspace: config.agent.workspace,
+        onApproval: async () => false,
+        logger: silent ? { debug() {} } : console,
+      });
+      const result = await agent.run({
+        sessionId: session.id,
+        input,
+        signal: run.controller.signal,
+        onEvent: (ev) => captureRunEvent(run, ev),
+      });
+      completeRun(run, 'completed', { result });
+      const answer = typeof result?.answer === 'string' ? result.answer.slice(0, 2000) : null;
+      return { runId: run.runId, sessionId: session.id, answer };
+    } catch (err) {
+      completeRun(run, 'failed', { error: err });
+      throw fail(err?.message || String(err), { runId: run.runId, sessionId: session.id });
+    }
+  }
+
+  function writeFeatureAudit(type, data) {
+    try { writeAudit(memory, { type, data }); } catch { /* ignore */ }
+  }
+
+  let dreamInFlight = false;
+  let proactiveInFlight = false;
+
+  async function runScheduledDreaming() {
+    if (closing || dreamInFlight) return;
+    if (!config.memory?.dreaming?.enabled) return;
+    let provider;
+    try { provider = resolveProvider(config.provider); } catch { return; }
+    dreamInFlight = true;
+    try {
+      const mod = await loadDreamingModule();
+      const complete = makeCompleter(provider, { maxTokens: 1800, temperature: 0.2 });
+      const result = await mod.runDreaming({ memory, complete, config: config.memory?.dreaming || {} });
+      writeFeatureAudit('dream_run', {
+        trigger: 'schedule',
+        sessions: result?.examined?.sessions ?? null,
+        proposals: Array.isArray(result?.proposals) ? result.proposals.length : 0,
+        parseError: result?.parseError ?? null,
+      });
+    } catch (err) {
+      writeFeatureAudit('dream_run_failed', { trigger: 'schedule', error: redactSecrets(String(err?.message || err)).slice(0, 500) });
+    } finally {
+      dreamInFlight = false;
+    }
+  }
+
+  async function runScheduledProactive() {
+    if (closing || proactiveInFlight) return;
+    if (!config.agent?.proactive?.enabled) return;
+    let provider;
+    try { provider = resolveProvider(config.provider); } catch { return; }
+    proactiveInFlight = true;
+    try {
+      const mod = await loadProactiveModule();
+      const ProactiveEngine = mod.ProactiveEngine || mod.default;
+      const complete = makeCompleter(provider, { maxTokens: 900, temperature: 0.2 });
+      const engine = new ProactiveEngine({ memory, complete, config: config.agent?.proactive || {} });
+      const result = await engine.scan();
+      writeFeatureAudit('proactive_run', {
+        trigger: 'schedule',
+        produced: Array.isArray(result?.produced) ? result.produced.length : 0,
+        skipped: Array.isArray(result?.skipped) ? result.skipped.length : 0,
+      });
+    } catch (err) {
+      writeFeatureAudit('proactive_run_failed', { trigger: 'schedule', error: redactSecrets(String(err?.message || err)).slice(0, 500) });
+    } finally {
+      proactiveInFlight = false;
+    }
+  }
+
+  let dreamingTimer = null;
+  let proactiveTimer = null;
+  function clearFeatureTimers() {
+    if (dreamingTimer) { clearInterval(dreamingTimer); dreamingTimer = null; }
+    if (proactiveTimer) { clearInterval(proactiveTimer); proactiveTimer = null; }
+  }
+  function armFeatureTimers() {
+    clearFeatureTimers();
+    if (closing) return;
+    const dreaming = config.memory?.dreaming;
+    if (dreaming?.enabled) {
+      const ms = Math.max(1000, Number(dreaming.intervalMs) || 21600000);
+      dreamingTimer = setInterval(() => { runScheduledDreaming().catch(() => {}); }, ms);
+      dreamingTimer.unref?.();
+    }
+    const proactive = config.agent?.proactive;
+    if (proactive?.enabled) {
+      const ms = Math.max(30000, Number(proactive.intervalMs) || 300000);
+      proactiveTimer = setInterval(() => { runScheduledProactive().catch(() => {}); }, ms);
+      proactiveTimer.unref?.();
+    }
+  }
+
   function jobList() {
     try {
       if (jobManager && typeof jobManager.list === 'function') {
@@ -1023,6 +1366,12 @@ export async function startServer(opts = {}) {
         } catch { return { accounts: [], configured: 0 }; }
       })(),
       activeRuns: activeRuns.size,
+      features: {
+        dreaming: { ...(config.memory?.dreaming || {}) },
+        proactive: { ...(config.agent?.proactive || {}) },
+        relations: { ...(config.memory?.relations || {}), allowed: [...(config.memory?.relations?.allowed || [])] },
+        triggers: triggersConfig(config),
+      },
     };
   }
 
@@ -1042,6 +1391,332 @@ export async function startServer(opts = {}) {
     if (pathname === '/api/stats' && method === 'GET') {
       return sendJson(res, 200, buildStats({ tracker: statsTracker, memory, version: VERSION }));
     }
+
+    // --- P2 feature config (GET / PUT) ------------------------------------------
+    if (pathname === '/api/features/config' && method === 'GET') {
+      return sendJson(res, 200, {
+        dreaming: { ...(config.memory?.dreaming || {}) },
+        proactive: { ...(config.agent?.proactive || {}) },
+        relations: { ...(config.memory?.relations || {}), allowed: [...(config.memory?.relations?.allowed || [])] },
+        triggers: triggersConfig(config),
+      });
+    }
+    const featureMatch = /^\/api\/features\/config\/([^/]+)$/.exec(pathname);
+    if (featureMatch) {
+      const feature = decodeParam(featureMatch[1]);
+      if (!Object.prototype.hasOwnProperty.call(FEATURE_PATHS, feature)) {
+        throw new HttpError(404, `未知的功能配置 "${feature}"`);
+      }
+      const sectionPath = FEATURE_PATHS[feature];
+      const current = sectionPath.length === 2
+        ? config[sectionPath[0]]?.[sectionPath[1]]
+        : config[sectionPath[0]];
+      if (method === 'GET') {
+        const view = feature === 'triggers' ? triggersConfig(config) : { ...(current || {}) };
+        if (feature === 'relations' && Array.isArray(view.allowed)) view.allowed = [...view.allowed];
+        return sendJson(res, 200, { feature, config: view });
+      }
+      if (method === 'PUT') {
+        const body = await readJsonBody(req);
+        const next = normalizeFeatureSection(feature, current, body);
+        writeConfigSection(config.home, sectionPath, next);
+        if (sectionPath.length === 2) {
+          if (!config[sectionPath[0]] || typeof config[sectionPath[0]] !== 'object') config[sectionPath[0]] = {};
+          config[sectionPath[0]][sectionPath[1]] = next;
+        } else {
+          config[sectionPath[0]] = next;
+        }
+        if (feature === 'relations' && memory && memory.relations && typeof memory.relations === 'object') {
+          memory.relations = {
+            enabled: next.enabled !== false,
+            autoLink: next.autoLink !== false,
+            defaultRelation: next.defaultRelation,
+            allowed: [...next.allowed],
+            minWeight: next.minWeight,
+          };
+        }
+        if (feature === 'triggers' && triggerEngine) triggerEngine.config = triggersConfig(config);
+        armFeatureTimers();
+        const view = feature === 'triggers' ? triggersConfig(config) : (feature === 'relations' ? { ...next, allowed: [...next.allowed] } : { ...next });
+        return sendJson(res, 200, { ok: true, feature, config: view });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+
+    // --- S10 dreaming ------------------------------------------------------------
+    if (pathname === '/api/dream' && method === 'POST') {
+      if (closing) throw new HttpError(503, '服务正在关闭');
+      if (dreamInFlight) throw new HttpError(409, '整理任务正在进行中');
+      dreamInFlight = true;
+      try {
+        await readJsonBody(req);
+        const provider = resolveProviderOrHttpError();
+        let mod;
+        try { mod = await loadDreamingModule(); } catch (err) { throw new HttpError(500, `整理模块不可用：${err?.message || err}`); }
+        const complete = makeCompleter(provider, { maxTokens: 1800, temperature: 0.2 });
+        const result = await mod.runDreaming({ memory, complete, config: config.memory?.dreaming || {} });
+        writeFeatureAudit('dream_run', {
+          trigger: 'api',
+          sessions: result?.examined?.sessions ?? null,
+          proposals: Array.isArray(result?.proposals) ? result.proposals.length : 0,
+          parseError: result?.parseError ?? null,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      } finally {
+        dreamInFlight = false;
+      }
+    }
+    if (pathname === '/api/dream/proposals' && method === 'GET') {
+      const rawStatus = (url.searchParams.get('status') || 'pending').trim();
+      if (!['pending', 'applied', 'rejected', 'all'].includes(rawStatus)) throw new HttpError(400, 'status 无效');
+      const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+      let mod;
+      try { mod = await loadDreamingModule(); } catch (err) { throw new HttpError(500, `整理模块不可用：${err?.message || err}`); }
+      const proposals = mod.listDreamProposals(memory, { status: rawStatus === 'all' ? null : rawStatus, limit });
+      return sendJson(res, 200, { proposals });
+    }
+    const dreamDecision = /^\/api\/dream\/proposals\/([^/]+)\/(apply|reject)$/.exec(pathname);
+    if (dreamDecision && method === 'POST') {
+      const id = decodeParam(dreamDecision[1]);
+      const action = dreamDecision[2];
+      const body = await readJsonBody(req);
+      const reviewedBy = typeof body.reviewedBy === 'string' && body.reviewedBy.trim() ? body.reviewedBy.trim().slice(0, 80) : 'user';
+      const reason = typeof body.reason === 'string' ? body.reason.trim().slice(0, 500) : '';
+      let mod;
+      try { mod = await loadDreamingModule(); } catch (err) { throw new HttpError(500, `整理模块不可用：${err?.message || err}`); }
+      const result = action === 'apply'
+        ? await mod.applyDreamProposal(memory, id, { reviewedBy, ...(reason ? { reason } : {}) })
+        : mod.rejectDreamProposal(memory, id, { reviewedBy, ...(reason ? { reason } : {}) });
+      if (!result || result.ok === false || result.ok === undefined) {
+        const message = String(result?.error || '操作失败');
+        throw new HttpError(/not found|不存在|unknown/i.test(message) ? 404 : 400, message);
+      }
+      return sendJson(res, 200, { ok: true, ...result });
+    }
+
+    // --- S4 proactive -------------------------------------------------------------
+    if (pathname === '/api/proactive/suggestions' && method === 'GET') {
+      const rawStatus = (url.searchParams.get('status') || 'pending').trim();
+      if (!['pending', 'active', 'all'].includes(rawStatus)) throw new HttpError(400, 'status 无效');
+      const limit = parseLimit(url.searchParams.get('limit'), 100, 200);
+      let rows = [];
+      try {
+        rows = memory.listMemories({ status: rawStatus === 'all' ? 'all' : rawStatus, limit }) || [];
+      } catch { rows = []; }
+      const suggestions = rows.filter((m) => m && m.source === 'proactive');
+      return sendJson(res, 200, { suggestions });
+    }
+    if (pathname === '/api/proactive/run' && method === 'POST') {
+      if (closing) throw new HttpError(503, '服务正在关闭');
+      if (proactiveInFlight) throw new HttpError(409, '主动扫描正在进行中');
+      proactiveInFlight = true;
+      try {
+        await readJsonBody(req);
+        const provider = resolveProviderOrHttpError();
+        let mod;
+        try { mod = await loadProactiveModule(); } catch (err) { throw new HttpError(500, `主动扫描模块不可用：${err?.message || err}`); }
+        const ProactiveEngine = mod.ProactiveEngine || mod.default;
+        const complete = makeCompleter(provider, { maxTokens: 900, temperature: 0.2 });
+        const engine = new ProactiveEngine({ memory, complete, config: config.agent?.proactive || {} });
+        const result = await engine.scan();
+        writeFeatureAudit('proactive_run', {
+          trigger: 'api',
+          produced: Array.isArray(result?.produced) ? result.produced.length : 0,
+          skipped: Array.isArray(result?.skipped) ? result.skipped.length : 0,
+        });
+        return sendJson(res, 200, { ok: true, ...result });
+      } finally {
+        proactiveInFlight = false;
+      }
+    }
+    const proactiveDecision = /^\/api\/proactive\/suggestions\/([^/]+)\/(confirm|reject)$/.exec(pathname);
+    if (proactiveDecision && method === 'POST') {
+      const id = decodeParam(proactiveDecision[1]);
+      const action = proactiveDecision[2];
+      const body = await readJsonBody(req);
+      const suggestion = memory.getMemory(id);
+      if (!suggestion || suggestion.source !== 'proactive') throw new HttpError(404, '主动建议不存在');
+      if (suggestion.status !== 'pending') throw new HttpError(400, '建议不是待确认状态');
+      if (action === 'confirm') {
+        const updated = memory.approveMemory(id, { reviewedBy: 'user' });
+        if (!updated) throw new HttpError(404, '主动建议不存在');
+        return sendJson(res, 200, { ok: true, memory: typeof updated === 'object' && updated.id ? updated : (memory.getMemory(id) || updated) });
+      }
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 500) : '';
+      const updated = memory.rejectMemory(id, { reason });
+      if (!updated) throw new HttpError(404, '主动建议不存在');
+      return sendJson(res, 200, { ok: true, memory: typeof updated === 'object' && updated.id ? updated : (memory.getMemory(id) || updated) });
+    }
+
+    // --- S2 threads / subscriptions / triggers -----------------------------------
+    if (pathname === '/api/threads' && method === 'GET') {
+      return runEngineRoute(() => sendJson(res, 200, { threads: getTriggerEngine().listThreads() }));
+    }
+    if (pathname === '/api/threads' && method === 'POST') {
+      return runEngineRoute(async () => {
+        const body = await readJsonBody(req);
+        const thread = getTriggerEngine().createThread({ name: body.name, description: body.description });
+        return sendJson(res, 200, { ok: true, thread });
+      });
+    }
+    const threadEventsMatch = /^\/api\/threads\/([^/]+)\/events$/.exec(pathname);
+    if (threadEventsMatch) {
+      const id = decodeParam(threadEventsMatch[1]);
+      if (method === 'GET') {
+        return runEngineRoute(() => {
+          const engine = getTriggerEngine();
+          if (!engine.getThread(id)) throw new HttpError(404, '线程不存在');
+          const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+          return sendJson(res, 200, { events: engine.listEvents(id, { limit }) });
+        });
+      }
+      if (method === 'POST') {
+        return runEngineRoute(async () => {
+          const body = await readJsonBody(req);
+          const result = await getTriggerEngine().ingest(id, { type: body.type, payload: body.payload, source: body.source });
+          return sendJson(res, 200, result);
+        });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const threadMatch = /^\/api\/threads\/([^/]+)$/.exec(pathname);
+    if (threadMatch) {
+      const id = decodeParam(threadMatch[1]);
+      if (method === 'GET') {
+        return runEngineRoute(() => {
+          const detail = getTriggerEngine().getThreadDetail(id);
+          if (!detail) throw new HttpError(404, '线程不存在');
+          return sendJson(res, 200, { thread: detail, ...detail });
+        });
+      }
+      if (method === 'PATCH') {
+        return runEngineRoute(async () => {
+          const body = await readJsonBody(req);
+          const thread = getTriggerEngine().updateThread(id, body);
+          if (!thread) throw new HttpError(404, '线程不存在');
+          return sendJson(res, 200, { ok: true, thread });
+        });
+      }
+      if (method === 'DELETE') {
+        return runEngineRoute(() => {
+          const ok = getTriggerEngine().deleteThread(id);
+          if (!ok) throw new HttpError(404, '线程不存在');
+          return sendJson(res, 200, { ok: true });
+        });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (pathname === '/api/subscriptions' && method === 'GET') {
+      return runEngineRoute(() => {
+        const threadId = (url.searchParams.get('threadId') || '').trim() || null;
+        return sendJson(res, 200, { subscriptions: getTriggerEngine().listSubscriptions({ threadId }) });
+      });
+    }
+    if (pathname === '/api/subscriptions' && method === 'POST') {
+      return runEngineRoute(async () => {
+        const body = await readJsonBody(req);
+        const subscription = getTriggerEngine().createSubscription({
+          threadId: body.threadId,
+          sessionId: body.sessionId,
+          mode: body.mode,
+          filter: body.filter,
+          enabled: body.enabled,
+        });
+        return sendJson(res, 200, { ok: true, subscription });
+      });
+    }
+    const subscriptionMatch = /^\/api\/subscriptions\/([^/]+)$/.exec(pathname);
+    if (subscriptionMatch) {
+      const id = decodeParam(subscriptionMatch[1]);
+      if (method === 'GET') {
+        return runEngineRoute(() => {
+          const subscription = getTriggerEngine().getSubscription(id);
+          if (!subscription) throw new HttpError(404, '订阅不存在');
+          return sendJson(res, 200, { subscription });
+        });
+      }
+      if (method === 'PATCH') {
+        return runEngineRoute(async () => {
+          const body = await readJsonBody(req);
+          const subscription = getTriggerEngine().updateSubscription(id, body);
+          if (!subscription) throw new HttpError(404, '订阅不存在');
+          return sendJson(res, 200, { ok: true, subscription });
+        });
+      }
+      if (method === 'DELETE') {
+        return runEngineRoute(() => {
+          const ok = getTriggerEngine().deleteSubscription(id);
+          if (!ok) throw new HttpError(404, '订阅不存在');
+          return sendJson(res, 200, { ok: true });
+        });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (pathname === '/api/triggers' && method === 'GET') {
+      return runEngineRoute(() => {
+        const engine = getTriggerEngine();
+        const threadId = (url.searchParams.get('threadId') || '').trim() || null;
+        if (threadId) return sendJson(res, 200, { triggers: engine.listTriggers({ threadId }) });
+        return sendJson(res, 200, {
+          threads: engine.listThreads(),
+          subscriptions: engine.listSubscriptions({}),
+          triggers: engine.listTriggers({}),
+        });
+      });
+    }
+    if (pathname === '/api/triggers' && method === 'POST') {
+      return runEngineRoute(async () => {
+        const body = await readJsonBody(req);
+        const trigger = getTriggerEngine().createTrigger({
+          threadId: body.threadId,
+          name: body.name,
+          eventType: body.eventType,
+          pattern: body.pattern,
+          action: body.action,
+          prompt: body.prompt,
+          enabled: body.enabled,
+        });
+        return sendJson(res, 200, { ok: true, trigger });
+      });
+    }
+    if (pathname === '/api/triggers/dispatches' && method === 'GET') {
+      return runEngineRoute(() => {
+        const triggerId = (url.searchParams.get('triggerId') || '').trim() || null;
+        const threadId = (url.searchParams.get('threadId') || '').trim() || null;
+        const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+        const dispatches = getTriggerEngine().listDispatches({ triggerId, threadId, limit });
+        return sendJson(res, 200, { dispatches });
+      });
+    }
+    const triggerMatch = /^\/api\/triggers\/([^/]+)$/.exec(pathname);
+    if (triggerMatch) {
+      const id = decodeParam(triggerMatch[1]);
+      if (id === 'dispatches') throw new HttpError(405, 'Method not allowed');
+      if (method === 'GET') {
+        return runEngineRoute(() => {
+          const trigger = getTriggerEngine().getTrigger(id);
+          if (!trigger) throw new HttpError(404, '触发器不存在');
+          return sendJson(res, 200, { trigger });
+        });
+      }
+      if (method === 'PATCH') {
+        return runEngineRoute(async () => {
+          const body = await readJsonBody(req);
+          const trigger = getTriggerEngine().updateTrigger(id, body);
+          if (!trigger) throw new HttpError(404, '触发器不存在');
+          return sendJson(res, 200, { ok: true, trigger });
+        });
+      }
+      if (method === 'DELETE') {
+        return runEngineRoute(() => {
+          const ok = getTriggerEngine().deleteTrigger(id);
+          if (!ok) throw new HttpError(404, '触发器不存在');
+          return sendJson(res, 200, { ok: true });
+        });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+
 
     if (pathname === '/api/jobs' && method === 'GET') {
       return sendJson(res, 200, { jobs: jobList() });
@@ -1550,6 +2225,57 @@ export async function startServer(opts = {}) {
         memory: result.memory ?? null,
       });
     }
+
+    // --- S13 memory relations (links / evolve) -----------------------------------
+    const memLinksMatch = /^\/api\/memories\/([^/]+)\/links$/.exec(pathname);
+    if (memLinksMatch) {
+      const id = decodeParam(memLinksMatch[1]);
+      if (!memory.getMemory(id)) throw new HttpError(404, '记忆不存在');
+      if (method === 'GET') {
+        return sendJson(res, 200, { links: memory.listMemoryLinks(id) });
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const toId = typeof body.toId === 'string' ? body.toId.trim() : '';
+        if (!toId) throw new HttpError(400, 'toId 不能为空');
+        if (toId === id) throw new HttpError(400, '不能给记忆链接它自己');
+        if (!memory.getMemory(toId)) throw new HttpError(404, '目标记忆不存在');
+        const relation = typeof body.relation === 'string' && body.relation.trim() ? body.relation.trim() : 'similar';
+        if (!VALID_RELATIONS.includes(relation)) throw new HttpError(400, `不支持的关系类型：${relation}`);
+        const weight = body.weight === undefined || body.weight === null
+          ? 1
+          : featureNumber(body.weight, 'weight', { min: 0, max: 1 });
+        const ok = memory.linkMemories(id, toId, relation, weight);
+        if (!ok) throw new HttpError(400, '创建链接失败');
+        return sendJson(res, 200, { ok: true, link: { fromId: id, toId, relation, weight } });
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const memEvolveMatch = /^\/api\/memories\/([^/]+)\/evolve$/.exec(pathname);
+    if (memEvolveMatch && method === 'POST') {
+      const id = decodeParam(memEvolveMatch[1]);
+      if (!memory.getMemory(id)) throw new HttpError(404, '记忆不存在');
+      const body = await readJsonBody(req);
+      if (body.content !== undefined && typeof body.content !== 'string') throw new HttpError(400, 'content 必须是字符串');
+      if (body.kind !== undefined && typeof body.kind !== 'string') throw new HttpError(400, 'kind 必须是字符串');
+      let importance;
+      if (body.importance !== undefined && body.importance !== null) {
+        importance = featureNumber(body.importance, 'importance', { min: 0, max: 1 });
+      }
+      if (body.relation !== undefined && (typeof body.relation !== 'string' || !VALID_RELATIONS.includes(body.relation.trim()))) {
+        throw new HttpError(400, 'relation 不是支持的关系类型');
+      }
+      const result = await memory.evolveMemory(id, {
+        ...(body.content !== undefined ? { content: body.content } : {}),
+        ...(body.kind !== undefined ? { kind: body.kind.trim() } : {}),
+        ...(importance !== undefined ? { importance } : {}),
+        ...(Array.isArray(body.tags) ? { tags: body.tags } : {}),
+        ...(body.relation !== undefined ? { relation: body.relation.trim() } : {}),
+        ...(typeof body.reason === 'string' ? { reason: body.reason } : {}),
+      });
+      if (!result) throw new HttpError(400, '演化失败：内容为空或记忆不存在');
+      return sendJson(res, 200, { ok: true, ...result });
+    }
     const memMatch = /^\/api\/memories\/([^/]+)$/.exec(pathname);
     if (memMatch && method === 'DELETE') {
       const id = decodeParam(memMatch[1]);
@@ -1770,6 +2496,7 @@ export async function startServer(opts = {}) {
   runAuditPrune();
   const auditPruneTimer = setInterval(runAuditPrune, 60 * 60 * 1000);
   auditPruneTimer.unref?.();
+  armFeatureTimers();
 
   const server = http.createServer((req, res) => {
     (async () => {
@@ -1897,6 +2624,7 @@ export async function startServer(opts = {}) {
     server.once('listening', onListening);
     server.listen(desiredPort, host);
   }).catch(async (err) => {
+    clearFeatureTimers();
     clearInterval(auditPruneTimer);
     closeJobs();
     try { await closeEmailClients(); } catch { /* ignore */ }
@@ -1926,6 +2654,7 @@ export async function startServer(opts = {}) {
     if (closePromise) return closePromise;
     closePromise = (async () => {
       closing = true;
+      clearFeatureTimers();
       clearInterval(auditPruneTimer);
       for (const run of activeRuns.values()) abortRun(run);
       await new Promise((resolve) => {

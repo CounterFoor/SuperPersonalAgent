@@ -70,6 +70,8 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 
 `ui.showInDock` 仅影响 macOS 桌面端（默认 `false`：仅托盘与热键，不占 Dock）。`agent.systemPrompt` 为用户自定义附加提示词（默认空，上限 20000 字符），总是拼接在不可覆盖的安全与审批边界之后。`email.accounts` 中 `password` / `accessToken` 支持 `env:VAR` 占位，列表与日志只输出掩码；没有密码的账户 `configured:false`。
 
+P2 追加配置键（默认值以 `src/config.js` 为准，均可经 `GET|PUT /api/features/config/:feature` 读取/修改并原子写回 `config.json`）：`memory.relations = {enabled:true, autoLink:true, defaultRelation:'similar', allowed:['similar','supports','contradicts','causes','refines'], minWeight:0.55}`；`memory.dreaming = {enabled:false, intervalMs:21600000, idleAfterMs:1800000, maxSessions:10, maxMessagesPerSession:20, maxMemories:100, maxProposals:10, requireConfirmation:true}`；`agent.proactive = {enabled:false, intervalMs:300000, confidenceThreshold:0.75, maxCandidates:5, maxContextChars:6000, requireConfirmation:true}`；`triggers = {enabled:false, maxThreads:50, maxEventsPerThread:200, allowSlowPath:true}`。`memory.relations.enabled` 表示是否创建新的类型化链接与自动链接（旧的 `similar` 链接仍可读）；`dreaming` / `proactive` / `triggers` 默认关闭。
+
 `resolveSecret` 与嵌入模块每次调用都会解析 `env:VAR`、`${VAR}`，其余按字面量处理，因此在运行中更换环境变量无需重载模块。`redactSecrets` 会遮盖 `sk-…`、`Bearer …`、`key=…` 等模式。
 
 ## 3. 记忆子系统（`src/memory/*`）
@@ -109,7 +111,9 @@ await store.init();
   - 空查询返回按 importance/recency 排序的条目；搜索本身不修改访问计数。
 - `supersedeMemory(oldId, newId)`（旧条目置 `supersededBy`，默认不参与检索）、`recordMemoryAccess(ids)`、`memoryStats() → { total, byKind, profileEntries }`。
 - `linkMemories(fromId, toId, relation = 'similar', weight = 1)`；`getLinkedMemories(id, { depth = 1, limit = 10 })`（附加 `linkRelation`、`linkWeight`）。
+- **P2 类型化关系（S13）**：`VALID_RELATIONS = ['similar','supports','contradicts','causes','refines']`；`linkMemories(fromId, toId, relation = 'similar', weight = 1)` 校验关系类型、权重（0..1）、禁止自链接、不存在返回 false；`unlinkMemories(fromId, toId, relation?)`；`listMemoryLinks(id)` 返回链接数组，每项 `{fromId, toId, relation, weight, createdAt, direction:'in'|'out', otherId, otherContent}`；`getMemory(id, { includeLinks = false })` 可带 `links` 数组；`getLinkedMemories(id, { depth = 1, limit = 10, relation = null })` 支持按关系过滤；`async evolveMemory(id, { content?, kind?, importance?, tags?, relation?, reason? })` 保存新版本并写 `memory_evolved` 审计（需要新链接时用 `relation`）。旧 `'related'` 关系读写兼容但不产生新审计。
 - Memory 对象：`{ id, content, kind, importance, source, tags, sessionId, createdAt, updatedAt, lastAccessedAt, accessCount, supersededBy }`，时间为 ISO-8601 UTC 字符串。
+- 记忆 `status` 可为 `pending | active | rejected | superseded | closed`；`closed` 由 Dreaming 的 `close` 提案应用后写入（不参与默认活跃检索）。
 - `audit(entry)` / `listAudit({ limit = 100, sessionId = null })`：追加式 `{ sessionId, type, data, createdAt }`。注意：`data` 为明文，可能包含完整工具参数与用户消息。
 - `exportData() → { exportedAt, sessions, messages, memories, profile, links }`；`close()`。
 
@@ -294,6 +298,37 @@ await client.close();
 - **移动端**：`src/mobile/` 是 `/m/` 提供的 PWA（`app.js`、`protocol.js`、`message-queue.js`、`sw.js`、manifest；Service Worker 缓存名 `spa-mobile-shell-v2` 并预缓存 `message-queue.js`）；`mobile/` 是 uni-app 跨端 App（Vue 3 + Vite，页面见 `mobile/pages.json`，H5 构建 `npm --prefix mobile run build:h5`，产物在 `mobile/dist/build/h5`）。移动 PWA 每个标签页有独立的待发送消息队列：当前运行流式输出时仍可输入并发送，消息进入该标签的队列并在对话区上方显示可移除的排队 chip，当前运行完成或被取消后自动发送下一条；运行失败时队列保留，等待用户手动重发或移除。原生 HarmonyOS Next / iOS / Android 未在本机真机构建验证；H5 只验证构建成功，未做真实浏览器交互验证。
 - **限制**：远程网关默认关闭（`remote.enabled:false`）；真实公网 Relay、真实 CA 证书与真实设备网络未测试；见 `docs/SECURITY.md`。
 
+## 7.6 P2 智能能力（Dreaming / Proactive / 类型化关系 / Thread-Trigger）
+
+**配置端点**
+- `GET /api/features/config` → `{dreaming, proactive, relations, triggers}`（四块完整配置）。
+- `GET|PUT /api/features/config/:feature`（`feature` 仅 `dreaming|proactive|relations|triggers`）→ `{feature, config}` / `{ok:true, feature, config}`；字段做类型、范围与枚举校验后原子写回 `config.json` 并更新内存配置；`triggers` 与 `relations` 会同步更新运行中的引擎/记忆存储，`dreaming`/`proactive` 会重新 arm/clear 进程内定时器。
+
+**S10 Dreaming（离线整理，默认关闭）**
+- `POST /api/dream` → `{ok:true, ...result}`（对历史会话与活跃记忆调用模型生成待确认提案；缺 Provider 400，已有运行 409，服务关闭中 503）。
+- `GET /api/dream/proposals?status=pending|applied|rejected|all&limit=` → `{proposals}`（`limit` 默认 50、上限 200）。
+- `POST /api/dream/proposals/:id/apply` 或 `/reject`，请求体 `{reason?, reviewedBy?}` → `{ok:true, ...}`；`apply` 按提案类型写入 `merge/close/insight/link/supersede` 记忆或关系并写审计，`reject` 保留拒绝原因；不存在 404，不可应用 400。
+
+**S4 Proactive（主动扫描，仅提案，默认关闭）**
+- `POST /api/proactive/run` → `{ok:true, ...result}`（模型基于活跃记忆生成低风险候选，经置信度阈值过滤后写入 `source:'proactive'`、`status:'pending'` 的提案；不自动批准、不执行工具；并发 409）。
+- `GET /api/proactive/suggestions?status=pending|active|all&limit=` → `{suggestions}`（仅 `source === 'proactive'` 的记忆）。
+- `POST /api/proactive/suggestions/:id/confirm` 或 `/reject`，请求体 `{reason?}` → `{ok:true, memory}`；非 `proactive` 来源或不存在 404，非 pending 400。
+- SSE `proactive_suggestion` 推送尚未实现（Web 通过刷新/手动运行查看）。
+
+**S13 记忆关系**
+- `GET /api/memories/:id/links` → `{links:[{fromId, toId, relation, weight, createdAt, direction, otherId, otherContent}]}`。
+- `POST /api/memories/:id/links {toId, relation?, weight?}` → `{ok:true, link:{fromId,toId,relation,weight}}`；记忆不存在 404，自链接/非法关系/权重越界 400。
+- `POST /api/memories/:id/evolve {content?, kind?, importance?, tags?, relation?, reason?}` → `{ok:true, ...}`（内容为空或记忆不存在 400）。
+
+**S2 Threads / Subscriptions / Triggers（默认关闭）**
+- `GET|POST /api/threads` → `{threads}` / `{ok:true, thread}`（`name` 必填）；`GET|PATCH|DELETE /api/threads/:id` → `{thread, ...detail}` / `{ok:true, thread}` / `{ok:true}`（删除级联订阅、触发器、事件与派发）。
+- `GET /api/threads/:id/events?limit=` → `{events}`；`POST /api/threads/:id/events {type?, payload?, source?}` → 写入 `thread_events` 并按订阅/触发器匹配执行 Fast Path（写通知/事件）或 Slow Path（`run_agent` 启动后台 Agent 运行；失败记录 `trigger_run_failed` 审计）；`triggers.allowSlowPath:false` 时只记录事件与跳过派发；返回 `{event, ...}` 或引擎 ingest 结果（以 `src/core/triggers.js` 为准）。
+- `GET|POST /api/subscriptions` → `{subscriptions}` / `{ok:true, subscription}`（`threadId` 绑定线程，`mode` 为 `fast|slow|both`）；`GET|PATCH|DELETE /api/subscriptions/:id` 同形。
+- `GET|POST /api/triggers` → 不带 `threadId` 时 `{threads, subscriptions, triggers}`，带 `threadId` 时 `{triggers}` / `{ok:true, trigger}`（`threadId, name?, eventType, pattern?, action, prompt?, enabled?`）；`GET|PATCH|DELETE /api/triggers/:id` 同形。
+- `GET /api/triggers/dispatches?triggerId=&threadId=&limit=` → `{dispatches}`（派发记录，含 `status/path/error?/createdAt`）。
+- 五张表：`threads`、`subscriptions`、`triggers`、`thread_events`、`trigger_dispatches`；均存于 `spa.db`，外键级联删除；审计事件包括 `trigger_run_failed` 等（其余以 `src/server/index.js` 与 `src/core/triggers.js` 为准）。
+- 进程内 `setInterval` 调度器只在 `spa serve` 运行期间存在（`unref()`，`close()` 清理），进程退出停止，不跨重启恢复进行中的派发/扫描。
+
 ## 8. Web UI（`src/web/*`）
 
 纯静态 SPA，无 CDN、无构建、无第三方库，中文界面。桌面模式使用 `?desktop=1` 与 `window.spaDesktop`。
@@ -302,6 +337,7 @@ await client.close();
 - 边生成边排队输入：生成期间输入框保持可编辑，按 Enter 或点击发送不会丢弃文本，而是进入当前会话的消息队列（`src/web/message-queue.js`，按会话 id 隔离，新会话的首条运行绑定服务端返回的会话 id；草稿队列在新建会话或中止切换时清空）。输入框上方 `#composer-queue` 以「排队中/待发送 · N」和可截断的 chip 展示排队内容，点击 × 可移除单条；当前运行结束（完成、取消或服务端直接关闭流）时自动发送下一条；若以 `error` 结束则保留队列，此时按 Enter（输入框为空）或清空后再次发送都会触发队列。
 - 对话权限：输入框右侧提供「默认权限 / 完全权限」切换（`#access-toggle`，`aria-checked` 表示当前值）；无活动会话时仅作为新会话的初始权限，有活动会话时立即 `PATCH /api/sessions/:id {access}` 并乐观更新界面，失败时回滚并提示；每次 `POST /api/chat` 都携带当前 `access` 字段；顶栏副标题在完全权限时追加「完全权限」提示。
 - 会话与记忆：列表、新建、重命名、删除；记忆统计、搜索、添加、删除、画像增删；待确认记忆区（`GET /api/memories?status=pending`）支持「批准」（可附带 `replaceIds` 替换冲突旧记忆）与「拒绝」并显示冲突提示；工具/设置面板（当前 provider/model、工作区、工具清单与风险徽标、热键提示、**自定义系统提示词**：编辑、保存、恢复默认、预览有效提示词）；「邮件」面板（账户增删与连接测试、各账户/全部账户的邮件列表、按关键词搜索、邮件正文阅读）。除系统提示词与邮件账户外，不提供其他配置编辑。
+- P2「智能功能」导航面板：四个卡片——Dreaming（开关/间隔/手动运行/待确认提案 apply·reject）、Proactive（开关/阈值/手动扫描/确认·拒绝）、记忆关系（开关与自动链接/为记忆创建链接/演化）、订阅与触发（Threads / Subscriptions / Triggers 创建与查看、事件派发记录）；所有配置变更走 `PUT /api/features/config/:feature`；面板只做静态/纯函数测试（`tests/p2_web.test.js`），未做真实浏览器点击端到端验证。其余配置编辑范围不变。
 - 所有写请求（含 DELETE）都发送 `Content-Type: application/json`，满足服务端来源校验。模型输出不可信：不使用未转义的 `innerHTML`。
 
 ## 9. 桌面壳（`desktop/main.cjs`、`desktop/preload.cjs`）
@@ -326,7 +362,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + 远程/移动端 + 邮件/系统提示词 + 对话权限共 23 个测试文件、276 个用例（macOS 实测 274 通过、2 项平台专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。包含 `tests/p1_tools.test.js`、`p1_memory.test.js`、`p1_agent.test.js`、`p1_server.test.js`、`p1_remote.test.js`、`p1_mobile.test.js`、`p1_mobile_app.test.js`、`p1_relay.test.js`、`email.test.js`、`system_prompt.test.js`、`access.test.js`、`message-queue.test.js` 以及原有测试文件；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限共 29 个测试文件、355 个用例（Windows 实测 353 通过、2 项 POSIX 专用用例跳过、0 失败；macOS/Linux 实测 353 通过、2 项 Windows 专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增 P2 测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

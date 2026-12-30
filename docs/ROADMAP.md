@@ -48,6 +48,17 @@
 
 **未验证 / 未实现（诚实边界）**：真实手机网络、公网中转、真实模型经远程链路联调未验证；原生三端构建与真机运行未验证；H5 与 PWA 的真实浏览器 UI 交互、Service Worker 离线行为与推送未做端到端验证；应用锁未实现；远程审计写入用 best-effort（写审计失败不阻断连接）；PSK 邀请码不含过期机制。
 
+## P2 智能能力增量（已交付，尚未发版）
+
+| 条目 | 状态 | 已交付内容与边界 |
+| --- | --- | --- |
+| S13 记忆链接演化与类型化关系 | **已实现** | `similar` / `supports` / `contradicts` / `causes` / `refines` 类型化关系（旧 `related` 仍兼容，仅保留读写、不产生新审计）；`unlinkMemories`、`listMemoryLinks`、`getMemory({includeLinks})`、`getLinkedMemories` 支持 `relation` 过滤与 `depth`；`evolveMemory` 创建新记忆、标记旧记忆 `supersededBy` 并建立类型化链接与 `memory_evolved` 审计；`memory.relations` 控制自动链接的默认关系、允许集合、最小权重与开关；API：`GET/POST /api/memories/:id/links`、`POST /api/memories/:id/evolve` |
+| S10 离线 Dreaming / Sleep-time | **已实现（手动/定时，默认关闭）** | `src/memory/dreaming.js`：`runDreaming` 读取最近会话/消息与活跃记忆，调用模型生成 `merge` / `insight` / `supersede` / `close` / `link` 提案并只写入 `dream_proposals` 待确认队列（不直接改记忆）；`applyDreamProposal` / `rejectDreamProposal` 由用户确认后应用并写 `dream_applied` / `dream_rejected` 审计；`memory.dreaming` 配置 `enabled`（默认 `false`）、`intervalMs`、`idleAfterMs`、数量上限、`requireConfirmation`；API：`POST /api/dream`、`GET /api/dream/proposals`、`POST /api/dream/proposals/:id/apply|reject`；关闭的记忆状态为 `closed`（默认列表不返回） |
+| S4 受控主动执行 | **已实现（仅提案，默认关闭）** | `src/core/proactive.js`：`ProactiveEngine.scan` 汇总近期会话、活跃记忆与未完成任务，模型返回高置信候选（默认阈值 `0.75`，最多 `maxCandidates` 条），全部作为 `source:'proactive'` 的待确认 `insight` 提案进入记忆治理队列，绝不自动批准或调用工具；写 `proactive_suggestion` 审计；`agent.proactive` 默认 `enabled:false`；API：`GET /api/proactive/suggestions`、`POST /api/proactive/run`、`POST /api/proactive/suggestions/:id/confirm|reject`；SSE `proactive_suggestion` 推送尚未实现（Web 通过按钮手动刷新） |
+| S2 Thread / Trigger 订阅直通 | **已实现（Fast/Slow Path，默认关闭）** | `src/core/triggers.js`：`threads` / `subscriptions` / `triggers` / `thread_events` / `trigger_dispatches` 五张表；事件入线程后按事件类型与 JSON 条件过滤匹配触发器；Fast Path 记录 `notify` 或订阅派发，Slow Path 异步执行 `run_agent`（创建会话、渲染提示词、运行 Agent，记录 done/error 与 `trigger_run_failed` 审计）；`triggers` 配置 `enabled`（默认 `false`）、`maxThreads`、`maxEventsPerThread`、`allowSlowPath`；API：`/api/threads`、`/api/threads/:id/events`、`/api/subscriptions`、`/api/triggers`、`/api/triggers/:id/run`、`/api/events`、`/api/triggers/dispatches` |
+
+**P2 诚实边界**：Dreaming 与 Proactive 需要可用的模型 Provider，测试用本地 mock 覆盖；自动定时调度以 `setInterval` 进程内实现，进程退出即停止（无独立守护进程）；Proactive 不执行工具、不自动确认；Trigger 的 Slow Path 为受控异步 Agent 运行，不跨重启恢复进行中的派发；Web「智能功能」面板用静态/纯函数测试覆盖，未做真实浏览器点击端到端验证；新配置均默认关闭（除 S13 关系默认开启，保持旧自动链接行为兼容）；`/api/features/config` 之外没有通用配置写入接口。
+
 ## v0.1.0 已完成清单
 
 | 模块 | 已交付能力 |
@@ -60,7 +71,7 @@
 | 服务与 API | 本地 HTTP/SSE（默认 `127.0.0.1:8765`）、Host 检查、精确同源 `Origin` 校验（拒绝 `Origin: null` 与跨端口 loopback）与变更请求强制 `application/json`（CSRF 防护）、静态文件 `realpath` 边界、未预期错误泛化、180s 审批超时、会话/消息/记忆/档案/工具/审计 API、`/healthz` |
 | 三种入口 | CLI（init/doctor/chat/ask/serve/desktop/memory/profile/sessions/tools/ingest）、纯静态中文 Web UI（SSE 流式渲染、审批卡片、记忆与档案面板）、Electron 无边框悬浮窗（全局热键 + 托盘 + 置顶 + 失焦隐藏） |
 | 安全与隐私 | 记忆/摘要不可信数据定界与转义、CLI 完整参数审批（上限 8000 字符并提示未显示部分）、`ingest` 最小权限、POSIX 目录 `0700`/数据库 `0600`、embedding 密钥按调用解析与错误脱敏、Web UI 所有非 GET 请求统一 JSON Content-Type；独立审计 14 条发现（4 Medium / 8 Low / 2 Info）除 W13-13 为已知限制外均已修复/加固，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
-| 质量验证 | 276 项 hermetic 自动化测试（macOS 实测 274 通过、0 失败、2 项平台专用用例跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS 上 Muse / local 端点联调与桌面 Dock 常驻已验证；真实邮件服务器 IMAP 登录未在本仓库测试中覆盖（测试使用替身）；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+| 质量验证 | 355 项 hermetic 自动化测试（Windows 实测 353 通过、0 失败、2 项平台专用用例跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS 上 Muse / local 端点联调与桌面 Dock 常驻已验证；真实邮件服务器 IMAP 登录未在本仓库测试中覆盖（测试使用替身）；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
 
 已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证，抽取记忆默认进入待确认队列但 `profile` 更新与原始对话仍自动保存（`memory.governance.mode: "auto"` 可跳过提案确认）；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 
@@ -87,11 +98,11 @@
 
 | 编号 | 主题 | 状态 | 计划内容 |
 | --- | --- | --- | --- |
-| S10 | 离线 Dreaming / Sleep-time | **未实现** | `src/memory/dreaming.js` + `POST /api/dream`，空闲时对照消息校验记忆、合并重复、关闭矛盾、生成 `insight`，预览确认后应用 |
+| S10 | 离线 Dreaming / Sleep-time | **已实现（手动/定时，默认关闭）** | `src/memory/dreaming.js` + `POST /api/dream`，对照消息校验记忆、合并重复、关闭矛盾、生成 `insight`，预览确认后应用；见上方 P2 增量 |
 | S16 | 可执行技能库与自编译 | **部分实现（MVP）** | 已实现：`~/.spa/skills/<name>/SKILL.md`、frontmatter 解析、`skill_list` / `skill_load` 渐进披露、使用统计（加载/成功/失败）、CLI `skills` 管理、按任务结果记录技能成效。未实现：从已验证轨迹自动编译候选技能、人工准入队列与版本演进 |
-| S4 | 受控主动执行 | **未实现** | `agent.proactive`（默认关闭），仅对高置信候选做只读准备并入 `source:'proactive'` 记忆，经用户确认后交付；SSE `proactive_suggestion` |
-| S2 | Thread / Trigger 订阅直通 | **未实现** | `threads` / `subscriptions` / `triggers` 表与 Fast Path / Slow Path 事件分发 |
-| S13 | 记忆链接演化与类型化关系 | **未实现** | `supports` / `contradicts` / `causes` / `refines` 关系、按 relation 过滤、`evolveMemory(id)` 并写审计留痕 |
+| S4 | 受控主动执行 | **已实现（仅提案，默认关闭）** | `agent.proactive`（默认关闭），仅对高置信候选做只读准备并入 `source:'proactive'` 记忆，经用户确认后交付；Web 手动扫描/刷新（SSE `proactive_suggestion` 推送未实现） |
+| S2 | Thread / Trigger 订阅直通 | **已实现（Fast/Slow Path，默认关闭）** | `threads` / `subscriptions` / `triggers` / `thread_events` / `trigger_dispatches` 表与 Fast Path / Slow Path 事件分发 |
+| S13 | 记忆链接演化与类型化关系 | **已实现** | `supports` / `contradicts` / `causes` / `refines` 关系、按 relation 过滤、`evolveMemory(id)` 并写审计留痕（旧 `related` 兼容） |
 | S15 | 实体/关键词/时间四信号检索 | **未实现** | `entities` 列、实体重叠打分、时间意图解析与 top-N 重排 |
 | S20 | MCP 规范演进与能力扩展 | **未实现**（`nextCursor` 与 server→client `ping` 已实现） | `listResources` / `listPrompts` / `readResource`，协商新规范 `server/discover` 与 `_meta.protocolVersion`，支持 Streamable HTTP 传输，细化 MCP 工具风险分级 |
 | S21 | 系统级助手操作规范 | **未实现** | 桌面系统通知、全局暂停热键、文件写入 diff 预览卡片、项目 `AGENTS.md` 规范按需加载 |
