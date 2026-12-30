@@ -39,9 +39,18 @@ async function rmWithRetry(dir) {
   }
 }
 
+function canonicalPath(p) {
+  const resolved = path.resolve(p);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function samePath(a, b) {
-  const x = path.resolve(a);
-  const y = path.resolve(b);
+  const x = canonicalPath(a);
+  const y = canonicalPath(b);
   return IS_WIN ? x.toLowerCase() === y.toLowerCase() : x === y;
 }
 
