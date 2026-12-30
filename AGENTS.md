@@ -21,7 +21,7 @@ npm run demo                   # 演示脚本
 npm run test:ui                # Electron/UI 冒烟（需要桌面环境）
 ```
 
-- 当前 `npm test` / `npm run verify` 共 276 项测试：Windows 上应为 274 通过、2 跳过（POSIX 权限断言），0 失败；macOS/Linux 实测 274 通过、2 跳过（Windows 专用断言，如 ADS 冒号路径），0 失败。
+- 当前 `npm test` / `npm run verify` 共 378 项测试：Windows 上应为 376 通过、2 跳过（POSIX 权限断言），0 失败；macOS/Linux 实测 376 通过、2 跳过（Windows 专用断言，如 ADS 冒号路径），0 失败。
 - CI（`.github/workflows/ci.yml`）在 `ubuntu-latest`、`windows-latest`、`macos-15-intel`（x86_64）、`macos-15`（Apple Silicon arm64）上运行 `node --test --test-concurrency=2`。不要删除 arm64 任务；不要修改 macOS runner 的架构校验步骤。`mobile/` 的 H5 构建可用 `npm --prefix mobile run build:h5`（需先在 `mobile/` 安装依赖）；原生 App 构建不在 CI 内。
 
 ## 代码布局

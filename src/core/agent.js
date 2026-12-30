@@ -1138,6 +1138,7 @@ export class Agent {
             explicitRemember,
             spillIds: spilledIds,
             spill: spillInfo,
+            parentAgent: this,
           });
         } catch (err) {
           return { ok: false, output: '', error: err?.message || String(err), meta: { durationMs: 0, risk: 'unknown' } };

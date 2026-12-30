@@ -108,6 +108,19 @@ export function defaultConfig() {
       denyRules: [],
       jobs: { maxJobs: 16, maxOutputBytes: 1048576, retentionMs: 3600000 },
     },
+    agents: {
+      default: 'spa',
+      dsh: {
+        enabled: true,
+        command: 'dsh',
+        profile: 'headless',
+        permissionMode: 'read-only',
+        approvalPolicy: 'never',
+        addDirs: [],
+        timeoutMs: 600000,
+        maxOutputChars: 12000,
+      },
+    },
     mcp: { servers: {} },
     ui: {
       hotkey: 'CommandOrControl+Shift+Space',
@@ -231,13 +244,14 @@ export function loadConfig({ home = resolveHome(), env = process.env } = {}) {
   const config = deepMerge(defaultConfig(), fileConfig);
 
   // Light shape validation — helpful errors instead of cryptic crashes later.
-  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote', 'email', 'triggers']) {
+  for (const key of ['providers', 'context', 'memory', 'embedding', 'tools', 'agents', 'mcp', 'ui', 'agent', 'server', 'task', 'skills', 'watchdog', 'audit', 'remote', 'email', 'triggers']) {
     if (!isPlainObject(config[key])) throw new ConfigError(`配置项 "${key}" 必须是对象`);
   }
   for (const [sectionPath, section] of [
     ['memory.relations', config.memory.relations],
     ['memory.dreaming', config.memory.dreaming],
     ['agent.proactive', config.agent.proactive],
+    ['agents.dsh', config.agents.dsh],
   ]) {
     if (!isPlainObject(section)) throw new ConfigError(`配置项 "${sectionPath}" 必须是对象`);
   }

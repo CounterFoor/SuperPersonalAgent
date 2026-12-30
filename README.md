@@ -29,6 +29,7 @@ SPA (v0.1.0) 用一个可插拔的 Agentic Loop 连接本地或远程大模型�
 | **确定性策略：Hooks / denyRules / 并行只读** | `tools.hooks` 支持 `preToolUse` / `postToolUse` / `stop`（可 deny / ask / flag），`tools.denyRules` 按规则拒绝工具调用；审批决策写入 `approval_decision` 审计。`context.maxParallelToolCalls = 4` 时，标记为 `parallelSafe` 的只读工具并发执行，写 / exec 调用作为屏障串行，事件按原顺序回放 |
 | **后台作业** | `shell_exec` 传 `run_in_background: true` 返回 `{ jobId, status: "running" }`，用 `job_output` / `job_list` / `job_kill` 读取、列出、终止；默认最多 `16` 个作业、单作业输出上限 `1 MiB`、保留 `1 小时`（`tools.jobs` 可配），`GET /api/jobs` 可查看概览 |
 | **Router/Worker 委派与 Watchdog** | `delegated_run` 工具把子任务交给独立会话的 Worker：默认只暴露只读工具、可用 `allowed_tools` 指定、禁止递归委派、只回传摘要；`Agent.start()/stop(runId)` 支持多 run 并发，`/api/chat` 的 SSE 事件携带 `runId`。`watchdog` 顶层配置（默认关闭）在长时间无进展时中止运行、写 `watchdog_stop` 审计并发 `watchdog_stop` 事件 |
+| **多 Agent 委派（LoopForge 借鉴 Phase 1）** | `delegated_run` 新增 `agent`（默认 `spa` 内置 Worker，也可选外部 CLI 适配器 `dsh`）与 `session_id`（仅外部适配器，续接持久会话）；`src/agents/` 提供适配器注册表与 DSH headless 适配器（`--profile headless --json` NDJSON 事件流、usage/steps 汇总、默认 `permissionMode:'read-only'` + `approvalPolicy:'never'`、脱敏截断、超时/取消终止进程树）；配置 `agents.dsh`；`GET /api/agents` 与 CLI `spa agents` 查看可用性。外部 CLI 首版仅接 DSH |
 | **审计与统计** | 固定审计事件类型（`run_start` / `run_end` / `tool_call` / `approval_decision` / `watchdog_stop` / `task_started` / `task_finished` / `memory_*` / `session_*` / `remote_*` 等）；`GET /api/audit` 支持 `type`（可重复）、`since`、`limit`、`offset`、`sessionId` 过滤；`GET /api/stats` 汇总 run 成功率、token、任务、工具调用、审批、记忆、审计与会话（run / token / 审批为进程内统计，重启清零）；`audit.maxEntries = 5000`、`audit.retentionDays = 30` 控制保留 |
 | **远程访问（E2EE）与移动端** | `spa remote invite/serve/relay` 提供配对邀请、主机服务和中转服务；配对后 WebSocket 升级，握手（P-256 ECDH + ECDSA + PSK proof）完成后所有消息走 AES-256-GCM 加密帧，中转只转发密文；支持 `direct`（wss + 指定 TLS 证书 + Host/Origin 白名单）与 `relay` 两种模式；已授权设备凭本机设备密钥免 PSK 重连。WebUI 内置 `/m/` 移动 PWA（严格 CSP、同源 Service Worker 仅缓存 shell），仓库 `mobile/` 为等价的 uni-app（Vue 3 + Vite）移动端源码 |
 | **可执行技能库** | `~/.spa/skills/<name>/SKILL.md` 存放可复用流程（frontmatter + 正文）；Agent 系统提示只列技能名与描述，需要时通过 `skill_load` 按需加载正文，避免一次性塞满上下文；记录每个技能的加载/成功/失败次数；CLI `spa skills list/show/create/update/remove/import/record` 管理 |
@@ -455,7 +456,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；共 29 个测试文件 355 项（Windows 实测 353 通过、2 项平台专用用例跳过、0 失败）
+npm test                        # node --test --test-concurrency=4；共 30 个测试文件 378 项（Windows 实测 376 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -467,7 +468,7 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1/P2 与远程/移动端的自动化测试已加入：当前共 29 个测试文件 355 项，Windows 实测 353 通过、2 项平台专用用例跳过、0 失败；H5 构建成功，原生三端与真实公网远程未验证（见上）。P2 的 Web「智能功能」面板由静态测试与纯函数测试覆盖，未做真实浏览器点击端到端验证。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1/P2、远程/移动端与多 Agent 适配器的自动化测试已加入：当前共 30 个测试文件 378 项，Windows 实测 376 通过、2 项平台专用用例跳过、0 失败；H5 构建成功，原生三端与真实公网远程未验证（见上）。P2 的 Web「智能功能」面板由静态测试与纯函数测试覆盖，未做真实浏览器点击端到端验证。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言，但**未在真实 macOS 机器上验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。
@@ -492,6 +493,8 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 v0.1.0 已完成 Agentic Loop、混合记忆 + 自动抽取 + 档案、15 个内置工具与 MCP、三种入口、审批与审计，并在首次发布前完成独立安全审计与加固（14 条发现：4 Medium / 8 Low / 2 Info；除 W13-13 记录为已知限制外均已修复或有针对性地加固，详见 [安全复核](docs/SECURITY_REVIEW.md)）。在此之后的增量已实现：**任务核验与自动修复闭环（S17 的一部分：写操作/命令退出码核验、带错误反馈重试、`TASK_UNVERIFIED`）**、**工具重复调用停滞检测（S8 的一部分：`STALLED` + 写回任务状态）**、**记忆治理（S14 的一部分：提案 / 批准 / 拒绝 / 冲突替换，默认 `proposal`）**、**可执行技能库（S16 的 MVP：`SKILL.md`、`skill_list` / `skill_load`、使用统计、CLI 管理，暂不含自动编译与版本演进）**。
 
 **P1 增量已交付（本次）**：S9 多块 Core 记忆与统计注入、`profile_patch`；S14 时序有效性（`validFrom` / `validTo` / `supersededReason`、`asOf`、抽取 `add/update/invalidate/supersede`）；S18 确定性 Hooks 与 `denyRules`；S19 并行只读工具调用（`maxParallelToolCalls`、`parallelSafe`）；S3 Inline & Spill 与链式召回（`nextCursor` / `linkedIds`，REST 分页）；S5 后台作业 `job_*` 与多 run 并发；S1 Router/Worker 委派（`delegated_run`）；S22 审计事件规范、过滤与 `/api/stats`；S8 外部进展 Watchdog（默认关闭）；S17 只读工具失败反思（`reflection_step`，默认由 `task.reflection` 控制）。**远程与移动端已交付**：E2EE 协议、配对/设备授权、直连与中转、`spa remote invite/serve/relay`、网关 RPC、WebUI `/m/` PWA 与 uni-app `mobile/`（H5 构建成功；iOS / HarmonyOS / Android 原生未构建验证；未做真实浏览器交互与真机网络测试）。其余方向仍按研究文档 [S1–S22](docs/research/super-agent-ideas.md) 推进，**以下为未实现项**：
+
+**多 Agent 适配器已交付（LoopForge 借鉴 Phase 1）**：`delegated_run` 支持 `agent` 与 `session_id` 参数；`src/agents/` 适配器注册表与 DSH 外部 CLI 适配器（headless `--json` NDJSON 流，默认 `read-only` + `never`，可配 `agents.dsh`）；`GET /api/agents` 与 `spa agents`。外部 CLI 首版只接 DSH，其它 CLI 与 LoopForge 借鉴的其余阶段（少打断审批、跨端续跑、自愈、复盘进化等）仍未实现。
 
 **P2 增量已交付（本次）**：S10 离线 Dreaming（手动/定时，默认关闭，提案确认后应用）；S4 受控主动建议（默认关闭，只生成待确认提案）；S2 Thread/Trigger 订阅直通（默认关闭，Fast/Slow Path）；S13 类型化记忆关系与 `evolveMemory` 演化留痕；四块功能均可在 Web「智能功能」面板配置与操作。**P2 仍未实现**：S15 四信号检索、S20 MCP 新规范与 resources/prompts、S21 系统通知与全局暂停热键；Proactive 不自动执行工具，SSE `proactive_suggestion` 推送、跨重启调度未实现。
 

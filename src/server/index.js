@@ -39,6 +39,8 @@ import {
 } from '../email/index.js';
 import { McpManager } from '../mcp/client.js';
 import { Agent, buildSystemPrompt, makeCompleter } from '../core/agent.js';
+import { createAgentRegistry, listAgents } from '../agents/index.js';
+import { registerDelegatedRunTool } from '../agents/tool.js';
 import { TriggerEngine, triggersConfig, renderPrompt } from '../core/triggers.js';
 import { SkillStore } from '../skills/index.js';
 import {
@@ -649,7 +651,8 @@ export async function startServer(opts = {}) {
     try { await skills.init(); } catch { /* skill store is optional */ }
   }
 
-  // --- delegated_run tool (optional; depends on src/core/delegator.js) -------------
+  // --- Multi-agent adapters + delegated_run tool (optional; depends on delegator) --
+  const agentRegistry = createAgentRegistry({ config, env: process.env });
   let delegateTaskFn = null;
   try {
     const delegator = await import('../core/delegator.js');
@@ -659,63 +662,18 @@ export async function startServer(opts = {}) {
   }
   if (delegateTaskFn) {
     try {
-      registry.register({
-        name: 'delegated_run',
-        description: 'Delegate a self-contained subtask to a restricted worker agent with its own session and return its summarized result.',
-        parameters: {
-          type: 'object',
-          properties: {
-            input: { type: 'string', description: 'Subtask instruction for the worker agent.' },
-            allowed_tools: {
-              type: 'array',
-              items: { type: 'string' },
-              description: 'Optional allow-list of tool names the worker may use.',
-            },
-            max_steps: { type: 'integer', description: 'Optional maximum number of worker steps.' },
-          },
-          required: ['input'],
-        },
-        risk: 'exec',
+      registerDelegatedRunTool({
+        registry,
+        config,
+        memory,
+        skills,
+        workspace: config.agent.workspace,
+        delegateTaskFn,
+        agentRegistry,
+        resolveProvider,
+        onApproval: null,
+        logger: silent ? { debug() {} } : console,
         source: 'server',
-        async handler(args, ctx = {}) {
-          const input = typeof args?.input === 'string' ? args.input.trim() : '';
-          if (!input) throw new Error('input 不能为空');
-          if (input.length > 100000) throw new Error('input 过长');
-          const allowedTools = Array.isArray(args.allowed_tools)
-            ? args.allowed_tools.filter((name) => typeof name === 'string' && name.trim())
-            : null;
-          const maxStepsRaw = Number(args.max_steps);
-          const maxSteps = Number.isFinite(maxStepsRaw) && maxStepsRaw > 0 ? Math.round(maxStepsRaw) : null;
-          let parentAgent = ctx.parentAgent || null;
-          if (!parentAgent) {
-            let provider;
-            try {
-              provider = resolveProvider(config.provider);
-            } catch (err) {
-              throw new Error(`delegated_run 无法解析模型提供方：${err?.message || err}`);
-            }
-            parentAgent = new Agent({
-              memory,
-              provider,
-              registry,
-              skills,
-              config,
-              workspace: config.agent.workspace,
-              onApproval: ctx.onApproval || null,
-              logger: silent ? { debug() {} } : console,
-            });
-          }
-          const result = await delegateTaskFn({
-            parentAgent,
-            parentSessionId: ctx.sessionId || null,
-            input,
-            allowedTools,
-            maxSteps,
-            signal: ctx.signal,
-            onEvent: () => {},
-          });
-          return JSON.stringify(result ?? null);
-        },
       });
     } catch {
       /* registering the optional tool must never break server startup */
@@ -1728,6 +1686,11 @@ export async function startServer(opts = {}) {
         if (skills && typeof skills.list === 'function') list = skills.list() || [];
       } catch { list = []; }
       return sendJson(res, 200, { skills: list });
+    }
+
+    if (pathname === '/api/agents' && method === 'GET') {
+      const agents = await listAgents({ config, env: process.env, registry: agentRegistry });
+      return sendJson(res, 200, { agents });
     }
 
     // --- Sessions ---

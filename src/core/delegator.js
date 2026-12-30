@@ -7,6 +7,7 @@
  * exposed so workers cannot recurse.
  */
 import { Agent } from './agent.js';
+import { createAgentRegistry } from '../agents/index.js';
 
 /** Names of tools a delegated worker may call. */
 export function selectAllowedTools(registry, allowedTools = null) {
@@ -128,6 +129,9 @@ export class RestrictedToolRegistry {
  * @param {string} opts.input
  * @param {string[]|null} [opts.allowedTools]
  * @param {number|null} [opts.maxSteps]
+ * @param {string} [opts.agent] Adapter id: 'spa' (default, built-in worker) or an external adapter such as 'dsh'.
+ * @param {{ sessionId?: string|null, cwd?: string }|null} [opts.agentOptions] External-agent options.
+ * @param {import('../agents/index.js').AgentAdapterRegistry|null} [opts.adapterRegistry]
  * @param {AbortSignal} [opts.signal]
  * @param {(event: object) => void} [opts.onEvent]
  */
@@ -137,15 +141,60 @@ export async function delegateTask({
   input,
   allowedTools = null,
   maxSteps = null,
+  agent = 'spa',
+  agentOptions = null,
+  adapterRegistry = null,
   signal,
   onEvent = () => {},
 } = {}) {
   if (!parentAgent) throw new Error('delegateTask requires parentAgent');
+  const agentId = typeof agent === 'string' && agent.trim() ? agent.trim().toLowerCase() : 'spa';
+  const text = typeof input === 'string' ? input : String(input ?? '');
+  if (!text.trim()) throw new Error('delegateTask requires non-empty input');
+  const safeOnEvent = (event) => {
+    try {
+      onEvent(event);
+    } catch {
+      /* a faulty listener must never break the worker */
+    }
+  };
+  // --- External CLI agents (e.g. dsh): no SPA session or tool registry needed -----
+  if (agentId !== 'spa') {
+    const registry = adapterRegistry || createAgentRegistry({ config: parentAgent.config || {}, env: process.env });
+    const adapter = registry.get(agentId);
+    if (!adapter) {
+      const available = ['spa', ...registry.ids()].join(', ');
+      throw new Error(`未知的 agent 适配器 "${agentId}"（可用：${available}）`);
+    }
+    const cwd = (agentOptions && typeof agentOptions.cwd === 'string' && agentOptions.cwd)
+      || parentAgent.workspace
+      || undefined;
+    const sessionId = agentOptions && typeof agentOptions.sessionId === 'string' && agentOptions.sessionId
+      ? agentOptions.sessionId
+      : null;
+    const run = await adapter.run({ input: text, cwd, sessionId, signal, onEvent: safeOnEvent });
+    return {
+      adapter: agentId,
+      workerSessionId: null,
+      workerTaskId: null,
+      summary: typeof run?.summary === 'string' ? run.summary : '',
+      truncated: run?.truncated === true,
+      sessionId: run?.sessionId ?? null,
+      steps: Number.isFinite(run?.steps) ? run.steps : 0,
+      usage: run?.usage && typeof run.usage === 'object'
+        ? run.usage
+        : { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      verified: false,
+      status: run?.status === 'completed' ? 'completed' : 'failed',
+      ...(run?.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
+      ...(run?.reason ? { reason: run.reason } : {}),
+      ...(run?.error ? { error: run.error } : {}),
+    };
+  }
   const memory = parentAgent.memory;
   if (!memory || typeof memory.createSession !== 'function') {
     throw new Error('delegateTask requires parentAgent.memory');
   }
-  const text = typeof input === 'string' ? input : String(input ?? '');
   // Delegated workers inherit the parent conversation's permission mode so a
   // Full Access conversation does not fall back to per-tool approvals.
   let parentAccess = 'default';
@@ -186,19 +235,14 @@ export async function delegateTask({
     sessionId: workerSessionId,
     input: text,
     signal,
-    onEvent: (event) => {
-      try {
-        onEvent(event);
-      } catch {
-        /* a faulty listener must never break the worker */
-      }
-    },
+    onEvent: safeOnEvent,
     noExtract: true,
     noCompact: false,
   });
 
   const answer = typeof result?.answer === 'string' ? result.answer : '';
   return {
+    adapter: 'spa',
     workerSessionId,
     workerTaskId: result?.taskId ?? null,
     summary: answer.slice(0, 4000),

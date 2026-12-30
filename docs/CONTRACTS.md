@@ -54,6 +54,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
              "denyRules": [], "hooks": [], // hooks: [{ id?, event: "preToolUse"|"postToolUse"|"stop", tool?, match?, flags?, action, reason? }]
              "jobs": { "maxJobs": 16, "maxOutputBytes": 1048576, "retentionMs": 3600000 } },
   "mcp": { "servers": {} },                   // name -> { command, args, env, cwd, timeoutMs }
+  "agents": { "default": "spa", "dsh": { "enabled": true, "command": "dsh", "profile": "headless", "permissionMode": "read-only", "approvalPolicy": "never", "addDirs": [], "timeoutMs": 600000, "maxOutputChars": 12000 } },
   "ui": { "hotkey": "CommandOrControl+Shift+Space", "alwaysOnTop": true, "hideOnBlur": true, "showInDock": false, "width": 620, "height": 780 },
   "watchdog": { "enabled": false, "stallMs": 120000, "intervalMs": 5000 },
   "audit": { "maxEntries": 5000, "retentionDays": 30 },
@@ -71,6 +72,8 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 `ui.showInDock` 仅影响 macOS 桌面端（默认 `false`：仅托盘与热键，不占 Dock）。`agent.systemPrompt` 为用户自定义附加提示词（默认空，上限 20000 字符），总是拼接在不可覆盖的安全与审批边界之后。`email.accounts` 中 `password` / `accessToken` 支持 `env:VAR` 占位，列表与日志只输出掩码；没有密码的账户 `configured:false`。
 
 P2 追加配置键（默认值以 `src/config.js` 为准，均可经 `GET|PUT /api/features/config/:feature` 读取/修改并原子写回 `config.json`）：`memory.relations = {enabled:true, autoLink:true, defaultRelation:'similar', allowed:['similar','supports','contradicts','causes','refines'], minWeight:0.55}`；`memory.dreaming = {enabled:false, intervalMs:21600000, idleAfterMs:1800000, maxSessions:10, maxMessagesPerSession:20, maxMemories:100, maxProposals:10, requireConfirmation:true}`；`agent.proactive = {enabled:false, intervalMs:300000, confidenceThreshold:0.75, maxCandidates:5, maxContextChars:6000, requireConfirmation:true}`；`triggers = {enabled:false, maxThreads:50, maxEventsPerThread:200, allowSlowPath:true}`。`memory.relations.enabled` 表示是否创建新的类型化链接与自动链接（旧的 `similar` 链接仍可读）；`dreaming` / `proactive` / `triggers` 默认关闭。
+
+**多 Agent 适配器配置（LoopForge 借鉴 Phase 1）**：`agents.default` 为 `delegated_run` 未显式指定 `agent` 时的默认适配器 id（默认 `spa`，即内置 Worker）。`agents.dsh`：`enabled`（默认 `true`）、`command`（默认 `dsh`；环境变量 `SPA_DSH_BIN` 优先于它）、`profile`（默认 `headless`）、`permissionMode`（`read-only|workspace-write|danger-full-access`，默认 `read-only`）、`approvalPolicy`（`ask|never`，默认 `never`）、`addDirs`（额外可访问目录，必须为绝对路径，默认 `[]`）、`timeoutMs`（默认 `600000`）、`maxOutputChars`（默认 `12000`）。`loadConfig` 要求 `agents` 与 `agents.dsh` 为普通对象（缺省时由默认值补齐）。模型经 `delegated_run` 的工具参数只能选择适配器与可选 `session_id`，**不能覆盖** `permissionMode` / `approvalPolicy` / `addDirs`。
 
 `resolveSecret` 与嵌入模块每次调用都会解析 `env:VAR`、`${VAR}`，其余按字面量处理，因此在运行中更换环境变量无需重载模块。`redactSecrets` 会遮盖 `sk-…`、`Bearer …`、`key=…` 等模式。
 
@@ -219,6 +222,12 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 
 **可执行技能库（`src/skills/index.js`）**：`SkillStore({ dir, maxSkillChars })`，方法 `async init()`、`list()`、`get(name)`、`load(name)`（同步读正文并递增 `usage.loads`）、`create({ name, description, body, version, tags, risk, whenToUse, overwrite })`、`update(name, patch)`、`remove(name)`、`async importFrom(source, { overwrite })`、`recordOutcome(name, success)`（统计 `successes`/`failures` 并持久化到 `.usage.json`，尽力写入不阻断主流程）。每个技能为 `<dir>/<name>/SKILL.md`（可选 frontmatter：`name/description/version/tags/risk/whenToUse`），内容含 `<!-- meta: {...} -->` 或纯正文均可解析；名称限制为 `^[a-z0-9][a-z0-9_-]{0,63}$`，拒绝路径穿越与符号链接逃逸。`parseSkillMarkdown` 同步导出供测试。
 
+**多 Agent 委派（`src/agents/*`、`src/core/delegator.js`）**
+- `delegated_run` 由 `src/agents/tool.js` 的 `registerDelegatedRunTool({ registry, config, memory, skills, workspace, delegateTaskFn, agentRegistry, resolveProvider, onApproval, logger, source })` 在服务端与 CLI `openRuntime` 注册，risk `exec`，source 为 `server`（服务端）或 `cli`（CLI）。参数：`input`（必填，非空，≤100000 字符）、`allowed_tools`（仅内置 spa Worker 使用，字符串数组）、`max_steps`（正整数，仅内置 spa Worker 使用）、`agent`（适配器 id，默认 `config.agents.default || 'spa'`，小写、匹配 `^[a-z0-9_-]+$` 且 ≤40 字符）、`session_id`（仅外部适配器使用，续接该适配器的持久会话；传给 `spa` 会被拒绝）。
+- `src/core/delegator.js` 的 `delegateTask({ parentAgent, parentSessionId, input, allowedTools, maxSteps, agent = 'spa', agentOptions, adapterRegistry, signal, onEvent })`：`spa` 走内置 Worker（新建独立会话、默认只暴露只读工具、禁止递归委派），返回值新增 `adapter:'spa'`；其它 id 走外部适配器（`createAgentRegistry({config, env}) ` 当前只注册 `dsh`），不创建 SPA 会话也不要求 Provider。外部路径返回统一形状：`{ adapter, workerSessionId:null, workerTaskId:null, summary, truncated, sessionId, steps, usage, verified:false, status:'completed'|'failed', exitCode?, reason?, error? }`。未知适配器抛 `未知的 agent 适配器 "<id>"（可用：spa, dsh）`。
+- `AgentAdapterRegistry`（`src/agents/index.js`）：`register(adapter)`（校验 `id`、`run` 函数与重复 id）、`get`、`has`、`ids`、`list`；`id` 必须匹配 `^[a-z0-9_-]+$`。内置 `spa` 不注册在表中，`listAgents({config, env, registry})` 返回 `{...spa, enabled:true, available:true}` 加各适配器 `describe()`。
+- `src/agents/dsh.js` 的 `DshAdapter`（id `dsh`，kind `external-cli`）：以 `dsh --profile <profile> --json [--session-id <id>] --permission-mode <m> --approval-policy <p> [--add-dir <绝对路径>...] -` 启动 DSH headless，prompt 经 stdin 传入；Windows 对 `.cmd`/`.bat` 经 `cmd.exe /d /s /c "<line>"` + `windowsVerbatimArguments` 启动。NDJSON 事件归一化为 `{ type:'agent_session'|'agent_status'|'agent_text'|'agent_thinking'|'agent_tool_call'|'agent_tool_result'|'agent_error'|'agent_event', agent:'dsh', ... }`（通过 `onEvent` 转发给调用方）；累计 `step_end.usage`（`inputTokens/outputTokens/totalTokens/cacheReadTokens/cacheWriteTokens/reasoningTokens`），`step_start` 计数为 `steps`。仅当退出码 0 且收到 `final` 事件时 `status:'completed'`；无 `final` 时 summary 回退到已流式文本并带 `error`（`dsh 没有返回 final 事件`）；`final.text` 经 `redactAgentText`（`sk-…`、`Bearer`、`api_key/token/secret/password` 赋值）脱敏后截断到 `maxOutputChars`。`timeoutMs` 超时或 `AbortSignal` 取消会终止进程树（Windows `taskkill /pid <pid> /T /F`，POSIX 进程组）；找不到命令时抛带配置提示的错误。`sessionId` 必须为非空、无控制字符且 ≤200 字符；`permissionMode` / `approvalPolicy` / `addDirs` 在 `buildArgs` 前校验，非法配置直接报错而不是静默降级。
+
 - 任何剪贴板/写文件等操作都不把不可信文本拼接进 shell 命令行（用 `execFile`/`spawn` 参数或环境变量）。`shell_exec` 本身就是经用户批准后执行命令的能力。
 
 **后台作业、Hooks 与并行只读**
@@ -283,6 +292,7 @@ await client.close();
 - `GET /api/stats` → 统计与遥测汇总（实现见 `src/server/stats.js`）。
 - `GET /api/jobs` → 后台作业列表；作业输出/终止通过工具 `job_output`/`job_kill`，**没有** `/api/jobs/:id/*` HTTP 端点。
 - `GET /api/skills` → 技能列表；**没有** `/api/skills/:name` 端点。
+- `GET /api/agents` → `{agents}`：内置 `{id:'spa', label, kind:'internal', enabled:true, available:true, description}` 加各外部适配器的 `describe()`（`{id, label, kind:'external-cli', enabled, available, command, profile, permissionMode, approvalPolicy, resolvedPath?, reason?}`）；只读，不探测登录态或实际调用 CLI。
 - `POST /api/tasks {input|message, provider?}` / `GET /api/tasks?limit=&sessionId=&status=` / `GET /api/tasks/:id` → `{task, runs, run}`；**没有** PATCH/DELETE/resume HTTP 端点（恢复用 CLI `spa task resume <id>` 或远程 RPC `tasks.resume`）。
 - `GET /api/memories?q=&limit=&kind=&status=&asOf=&cursor=&scope=` 支持游标分页与时间切片（返回 `memories` 与 `nextCursor`/`linkedIds` 等，详见实现）。
 - `GET /api/profile?block=` 返回 `{profile, blocks}`；`PUT /api/profile` 接受 `block`；`profilePatch` 对应远程 RPC。
@@ -362,7 +372,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限共 29 个测试文件、355 个用例（Windows 实测 353 通过、2 项 POSIX 专用用例跳过、0 失败；macOS/Linux 实测 353 通过、2 项 Windows 专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增 P2 测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限 + 多 Agent 适配器（`tests/agents.test.js`，23 项）共 30 个测试文件、378 个用例（Windows 实测 376 通过、2 项 POSIX 专用用例跳过、0 失败；macOS/Linux 实测 376 通过、2 项 Windows 专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`、`tests/agents.test.js`；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

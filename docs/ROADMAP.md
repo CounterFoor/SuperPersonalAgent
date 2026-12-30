@@ -13,6 +13,7 @@
 | 多邮箱只读读取 | `email.accounts` 多账户 IMAP 配置（`imapflow` + `mailparser`，密码支持 `env:VAR` 占位）；4 个只读工具 `email_accounts` / `email_list` / `email_read` / `email_search`（跨账户列出、阅读、搜索，单账户失败隔离）；`/api/email/*` 路由与 Web「邮件」面板（账户增删、连接测试、读信）；只读（不改已读、不发送、不删除），附件只返回元数据；凭据掩码与输出脱敏；邮件文本作为不可信数据 | 增量（未发版） |
 | 自定义系统提示词与 Dock 常驻 | `agent.systemPrompt` 追加自定义提示词（Web 工具面板可编辑/保存/重置/预览，`GET/PUT /api/system-prompt`，上限 20000 字符，始终位于不可覆盖的安全与审批边界之后）；桌面端 `ui.showInDock` 控制 macOS Dock 常驻 | 增量（未发版） |
 | 对话权限（Default / Full Access） | 会话新增 `access` 字段（默认 `default`，可设为 `full`，旧库自动迁移）；Default Access 沿用逐次审批，Full Access 在当前会话内自动放行需审批的工具调用（审计 `approval_decision`，`reason:'access:full'`），但不越过 `deny` 列表、`denyRules`、`preToolUse deny`、`approval mode: deny`、参数校验与工作区边界；Web 输入框右侧切换、CLI `spa sessions access <id> <default\|full>` 与 `chat` 内 `/access`、REST `PATCH /api/sessions/:id {access}` / `POST /api/chat {access}` / 远程 RPC `sessions.update` 与 `chat.send`（`access`）；委派 Worker 继承父会话权限；`session_access_changed` 审计 | 增量（未发版） |
+| 多 Agent 委派适配器（LoopForge 借鉴 Phase 1） | `delegated_run` 新增可选 `agent`（默认 `spa` 内置 Worker）与 `session_id`（仅外部适配器，续接持久会话）；新增 `src/agents/` 适配器层（`AgentAdapterRegistry`、`DshAdapter`、`registerDelegatedRunTool`）；DSH 适配器经 `dsh --profile headless --json` 读取 NDJSON 事件流，默认 `permissionMode:'read-only'` + `approvalPolicy:'never'`，支持 `addDirs` / `timeoutMs` / `maxOutputChars`，脱敏截断、超时与取消时终止进程树；新配置 `agents`；`GET /api/agents` 与 CLI `spa agents`。外部 CLI 首版仅接 DSH | 增量（未发版） |
 
 未包含：从轨迹自动编译候选技能与版本演进（S16 剩余）、`validFrom/validTo/supersededReason` 与 `asOf` 检索（S14 剩余）、外部 Watchdog 进程与 `watchdog_stop` 审计事件（S8 剩余）、只读工具失败反思写入 `insight`（S17 剩余）。
 
@@ -59,6 +60,14 @@
 
 **P2 诚实边界**：Dreaming 与 Proactive 需要可用的模型 Provider，测试用本地 mock 覆盖；自动定时调度以 `setInterval` 进程内实现，进程退出即停止（无独立守护进程）；Proactive 不执行工具、不自动确认；Trigger 的 Slow Path 为受控异步 Agent 运行，不跨重启恢复进行中的派发；Web「智能功能」面板用静态/纯函数测试覆盖，未做真实浏览器点击端到端验证；新配置均默认关闭（除 S13 关系默认开启，保持旧自动链接行为兼容）；`/api/features/config` 之外没有通用配置写入接口。
 
+## 多 Agent 适配器（LoopForge 借鉴 Phase 1，已交付，尚未发版）
+
+| 条目 | 状态 | 已交付内容与边界 |
+| --- | --- | --- |
+| 适配器层与 DSH 外部 CLI | **已实现（仅 DSH）** | `src/agents/dsh.js` 启动 DSH headless（`dsh --profile headless --json`，prompt 经 stdin 的 `-` 传入），解析 NDJSON 事件并归一化为 `agent_session` / `agent_status` / `agent_text` / `agent_thinking` / `agent_tool_call` / `agent_tool_result` / `agent_error` 事件；汇总 `usage` 与 `steps`，仅退出码 0 且有 `final` 时判定完成；`summary` 脱敏并截断到 `maxOutputChars`；超时/取消终止进程树。`delegated_run` 参数新增 `agent`（默认 `spa`）与 `session_id`；`GET /api/agents` 与 CLI `spa agents` 列出适配器可用性；配置见 `agents`。 |
+
+**诚实边界**：外部 CLI 目前只实现 DSH（via `--profile headless --json`）；其它 CLI（Claude Code、Codex 等）未接入。DSH 适配器是一次性/续接 `--session-id` 的委派调用：没有实时审批桥（默认 `approvalPolicy:'never'`，DSH 对需要审批的调用直接拒绝）、不读取/回写 DSH 本地会话历史、不支持云端 7x24 工作区或快照。LoopForge 借鉴方案的其余阶段（审批三挡/独立审查模型、跨端断点续跑、结果可信、RSI 复盘进化、定时与 Issue 自动化等）**尚未实现**。默认权限 `read-only` + `never`，可经 `config.json` 的 `agents.dsh` 显式调整，但模型不能经 `delegated_run` 工具参数覆盖。
+
 ## v0.1.0 已完成清单
 
 | 模块 | 已交付能力 |
@@ -71,7 +80,7 @@
 | 服务与 API | 本地 HTTP/SSE（默认 `127.0.0.1:8765`）、Host 检查、精确同源 `Origin` 校验（拒绝 `Origin: null` 与跨端口 loopback）与变更请求强制 `application/json`（CSRF 防护）、静态文件 `realpath` 边界、未预期错误泛化、180s 审批超时、会话/消息/记忆/档案/工具/审计 API、`/healthz` |
 | 三种入口 | CLI（init/doctor/chat/ask/serve/desktop/memory/profile/sessions/tools/ingest）、纯静态中文 Web UI（SSE 流式渲染、审批卡片、记忆与档案面板）、Electron 无边框悬浮窗（全局热键 + 托盘 + 置顶 + 失焦隐藏） |
 | 安全与隐私 | 记忆/摘要不可信数据定界与转义、CLI 完整参数审批（上限 8000 字符并提示未显示部分）、`ingest` 最小权限、POSIX 目录 `0700`/数据库 `0600`、embedding 密钥按调用解析与错误脱敏、Web UI 所有非 GET 请求统一 JSON Content-Type；独立审计 14 条发现（4 Medium / 8 Low / 2 Info）除 W13-13 为已知限制外均已修复/加固，详见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
-| 质量验证 | 355 项 hermetic 自动化测试（Windows 实测 353 通过、0 失败、2 项平台专用用例跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS 上 Muse / local 端点联调与桌面 Dock 常驻已验证；真实邮件服务器 IMAP 登录未在本仓库测试中覆盖（测试使用替身）；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
+| 质量验证 | 378 项 hermetic 自动化测试（Windows 实测 376 通过、0 失败、2 项平台专用用例跳过；本地 mock 服务与临时目录，无真实网络/API Key）；Windows 11 上核心、服务端、CLI、CLI demo 与真实 Electron UI 端到端冒烟已实测通过；macOS 上 Muse / local 端点联调与桌面 Dock 常驻已验证；真实邮件服务器 IMAP 登录未在本仓库测试中覆盖（测试使用替身）；macOS/Linux 真机、真实远程模型 API、原生三端与真实公网 Relay 未实测；独立安全审计与回归见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md) |
 
 已知限制（v0.1.0 接受，后续处理）：长会话恢复默认只读取最近 200 条消息（`getMessages` 默认 `limit=200`）；记忆去重与检索为全表线性计算（大库未优化）；提示词注入防护是分层缓解而非绝对保证，抽取记忆默认进入待确认队列但 `profile` 更新与原始对话仍自动保存（`memory.governance.mode: "auto"` 可跳过提案确认）；Shell/MCP 无沙箱；MCP 服务器继承当前进程环境变量；SQLite 无静态加密；无多用户认证/审计轮转；CLI 审批参数超过 8000 字符时只显示前段并明确警告。完整威胁模型与残余风险见 [SECURITY_REVIEW.md](SECURITY_REVIEW.md)。
 

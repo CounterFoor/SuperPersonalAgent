@@ -497,6 +497,15 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 - `McpManager.connectAll()` 以 `Promise.all` 并行连接所有 `config.mcp.servers`，单服务器失败只记录到 `errors[name]`（截断 1000 字并经脱敏）并关闭该客户端，不影响其他服务器。子进程继承当前进程环境变量（`env:VAR` 占位从 `process.env` 展开），因此配置 MCP 服务器时应留意其中可读取的凭据；该继承行为与隔离边界见 [SECURITY.md](SECURITY.md)。
 - `getToolDefs()` 命名 `sanitizeToolName('mcp__' + server + '__' + tool.name)`（非 `[A-Za-z0-9_-]` 替换为 `_`、总长 ≤64、冲突加 `_2` 后缀），固定 `risk:'network', source:'mcp'`，`parameters = inputSchema || {type:'object', properties:{}}`。`attach(registry, {override=false})` 跳过与已有工具重名；handler 调用 `client.callTool()`，`isError` 时抛错（由 `ToolRegistry` 转成 `{ok:false,error}`），否则返回 `res.text`。
 
+### 6.6 多 Agent 委派与 DSH 外部 CLI 适配器
+
+`src/agents/` 提供统一的子 Agent 适配器层（LoopForge 借鉴 Phase 1）：
+
+- `AgentAdapterRegistry`（`src/agents/index.js`）：`register(adapter)` 校验 `id`（`^[a-z0-9_-]+$`）、`run` 函数与唯一性；`createAgentRegistry({config, env})` 注册 `DshAdapter`；`listAgents({config, env, registry})` 返回内置 `spa`（kind `internal`，始终可用）与各适配器 `describe()`。
+- `DshAdapter`（`src/agents/dsh.js`）：参数 `--profile <profile> --json [--session-id <id>] --permission-mode <m> --approval-policy <p> [--add-dir <绝对路径>...] -`，prompt 经 stdin 写入；Windows 的 `.cmd`/`.bat` 经 `cmd.exe /d /s /c` 启动。stdout 按行解析 NDJSON：`session` → `agent_session`，`status` → `agent_status`，`text`/`thinking`/`tool_call`/`tool_result`/`error` 映射为同名 `agent_*` 事件（未知类型 → `agent_event`）；累计 `step_end.usage`，`step_start` 计步。仅 `exitCode === 0` 且收到 `final` 才返回 `status:'completed'`；否则 `status:'failed'` 并带 `error`（`dsh: ...` stderr 首行、`dsh 退出码 N`、`dsh 运行超时（Nms）` 或 `dsh 运行已取消`）。`final.text` 经 `redactAgentText` 脱敏后截断到 `maxOutputChars` 并置 `truncated`；无 `final` 时 summary 回退到已流式文本。超时/abort 时 Windows 用 `taskkill /pid <pid> /T /F`，POSIX 杀进程组。
+- `registerDelegatedRunTool(...)`（`src/agents/tool.js`）：服务端与 CLI `openRuntime` 共用注册 `delegated_run`（risk `exec`，参数 `input` / `allowed_tools` / `max_steps` / `agent` / `session_id`）。`agent` 默认 `config.agents.default || 'spa'`，`session_id` 仅适用于外部适配器（传给 `spa` 会报错）；工具参数不能覆盖适配器的 `permissionMode` / `approvalPolicy` / `addDirs`。
+- `delegateTask`（`src/core/delegator.js`）在 `agent !== 'spa'` 时走外部适配器分支，返回 `{adapter, workerSessionId:null, workerTaskId:null, summary, truncated, sessionId, steps, usage, verified:false, status, exitCode?, reason?, error?}`；内置 Worker 分支附加 `adapter:'spa'`。默认安全配置为 `permissionMode:'read-only'`、`approvalPolicy:'never'`；`SPA_DSH_BIN` 覆盖 `agents.dsh.command`。
+
 ---
 
 ## 7. 服务端与协议
@@ -505,7 +514,7 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 
 ### 7.1 REST 端点表
 
-P1 追加端点（完整字段以 [CONTRACTS.md](CONTRACTS.md) 与 `src/server/index.js` 为准）：`GET /api/audit`（`type`、`since`、`offset`、`limit`、`sessionId` 过滤，返回 `{entries, total, limit, offset, offsetExceeded?}`；`limit` 上限 500；保留上限与天数由 `config.audit` 控制，服务器启动时和每小时内部清理，没有 HTTP prune 端点）；`GET /api/stats`；`GET /api/tasks`、`POST /api/tasks`、`GET /api/tasks/:id`（恢复通过 CLI `spa task resume`，没有 HTTP resume/PATCH/DELETE）；`GET /api/jobs`（后台作业输出与终止通过 `job_output` / `job_kill` 工具，没有 HTTP 端点）；`GET /api/skills`；`/m/` 与 `/m/*` 由 `src/mobile/` 提供静态 PWA（`/m` 重定向到 `/m/`）；`GET /api/memories` 支持 `asOf`、`cursor`、`limit`、`status`、`scope`；`GET /api/profile` 支持 `block` 并返回 `blocks`；`POST /api/chat` 可携带 `runId`（并发 run，超限返回 `TOO_MANY_RUNS`）与 `delegated_run`（委派子运行）。
+P1 追加端点（完整字段以 [CONTRACTS.md](CONTRACTS.md) 与 `src/server/index.js` 为准）：`GET /api/audit`（`type`、`since`、`offset`、`limit`、`sessionId` 过滤，返回 `{entries, total, limit, offset, offsetExceeded?}`；`limit` 上限 500；保留上限与天数由 `config.audit` 控制，服务器启动时和每小时内部清理，没有 HTTP prune 端点）；`GET /api/stats`；`GET /api/tasks`、`POST /api/tasks`、`GET /api/tasks/:id`（恢复通过 CLI `spa task resume`，没有 HTTP resume/PATCH/DELETE）；`GET /api/jobs`（后台作业输出与终止通过 `job_output` / `job_kill` 工具，没有 HTTP 端点）；`GET /api/skills`；`GET /api/agents`（内置 `spa` 加各外部 CLI 适配器的 `describe()`，见 6.6 节）；`/m/` 与 `/m/*` 由 `src/mobile/` 提供静态 PWA（`/m` 重定向到 `/m/`）；`GET /api/memories` 支持 `asOf`、`cursor`、`limit`、`status`、`scope`；`GET /api/profile` 支持 `block` 并返回 `blocks`；`POST /api/chat` 可携带 `runId`（并发 run，超限返回 `TOO_MANY_RUNS`）与 `delegated_run`（委派子运行）。
 
 P2 追加端点：`GET /api/features/config`（一次返回 `dreaming/proactive/relations/triggers` 四块配置）；`GET|PUT /api/features/config/:feature`（`feature ∈ dreaming|proactive|relations|triggers`，校验后原子写回 `config.json`，更新内存配置与对应调度器）；`POST /api/dream`（手动运行一次整理，返回 `{ok, ...result}`，并发时 409，缺 Provider 400）、`GET /api/dream/proposals?status=pending|applied|rejected|all&limit=`、`POST /api/dream/proposals/:id/apply|reject`；`POST /api/proactive/run`（手动扫描，返回 `{ok, ...result}`）、`GET /api/proactive/suggestions?status=pending|active|all&limit=`、`POST /api/proactive/suggestions/:id/confirm|reject`；`GET|POST /api/memories/:id/links`（列出/创建类型化链接）、`POST /api/memories/:id/evolve`（演化记忆）；`GET|POST /api/threads`、`GET /api/threads/:id/events?limit=` 与 `POST /api/threads/:id/events`（写入事件并按订阅/触发器执行 Fast/Slow Path）、`GET|POST /api/subscriptions`、`GET|POST /api/triggers`、`GET /api/triggers/dispatches`（派发记录；不会撞上 `/api/triggers/:id`）；`/api/threads/:id`、`/api/subscriptions/:id`、`/api/triggers/:id` 另支持 GET/PATCH/DELETE。具体请求/响应字段见 [CONTRACTS.md](CONTRACTS.md) 7.6 节。
 
@@ -656,6 +665,7 @@ stateDiagram-v2
 | `remote` | `{enabled:false, mode:'relay', room:'', psk:'', relayUrl:'', hostKeyPath:'', devices:[], direct:{host:'127.0.0.1', port:8443, cert:'', key:'', allowedHosts:[]}, limits:{maxClients:8, maxMessageBytes:262144, ratePerSec:60}}` | 远程 E2EE 网关（直连/中转）配置；`enabled` 默认关闭；`direct.cert`/`key` 为用户自带 TLS 证书（不自动生成）；详见 [SECURITY.md](SECURITY.md) |
 | `mcp.servers` | `{}` | `{ "<name>": { command, args, env, cwd, timeoutMs } }`；`env` 支持 `env:VAR` |
 | `mcp.timeoutMs` | 未设（运行时回落 `tools.timeoutMs` 或 30000） | MCP 请求超时 |
+| `agents` | `{default:'spa', dsh:{enabled:true, command:'dsh', profile:'headless', permissionMode:'read-only', approvalPolicy:'never', addDirs:[], timeoutMs:600000, maxOutputChars:12000}}` | 多 Agent 委派适配器：`agents.default` 为 `delegated_run` 默认适配器；`agents.dsh` 配置 DSH headless 适配器（`SPA_DSH_BIN` 覆盖 `command`）；`permissionMode`/`approvalPolicy` 不能经工具参数覆盖 |
 | `ui.hotkey` / `alwaysOnTop` / `hideOnBlur` | `CommandOrControl+Shift+Space` / `true` / `true` | 桌面端全局热键、置顶、失焦隐藏 |
 | `ui.width` / `ui.height` | `620` / `780` | 桌面窗口尺寸（最小 420×560） |
 | `agent.name` / `agent.workspace` | `'SPA'` / `''` | system prompt 中的名称与有效工作区目录（默认 `<home>/workspace`） |
@@ -703,11 +713,12 @@ stateDiagram-v2
 | `tests/email.test.js` | 5 | 邮件引擎（注入假 `ImapFlow` 与解析器）：默认配置/密钥解析与掩码、多账户列表归一化与单账户失败隔离、`getMessage`/`search`/`testAccount`/连接缓存与 `closeAll`、`createEmailTools` 定义与只读执行（含脱敏）、默认导出函数绑定 |
 | `tests/system_prompt.test.js` | 4 | `defaultConfig`/`loadConfig` 暴露 `agent.systemPrompt`；`buildSystemPrompt` 在安全边界后定界追加并转义；`/api/system-prompt` GET/PUT 持久化、状态即时更新与输入校验；Agent 下一轮生效无需重启 |
 | `tests/skills.test.js` | 16 | `SkillStore` 初始化、frontmatter/tag 解析、缺失 frontmatter 回退、list/get/load 计数、create/update/remove、非法名称与路径穿越拒绝、importFrom 文件/目录/名称清洗、usage 持久化与损坏容错、符号链接/junction 逃逸防护、`parseSkillMarkdown` |
+| `tests/agents.test.js` | 23 | `agents` 配置默认值与对象校验；`DshAdapter.buildArgs`（profile/`--json`/`session-id`/`--add-dir`/非法 `permissionMode`/`approvalPolicy`/相对 addDirs/控制字符 sessionId 抛错）；`redactAgentText`；`describe()` 可用/不可用/禁用/`SPA_DSH_BIN`；用 fake 可执行文件离线跑 NDJSON 事件流、usage 累计、steps、argv/stdin/cwd、错误退出与 stderr 脱敏、exit 0 无 final、坏行忽略、`maxOutputChars` 截断、超时与 abort 进程树终止；`AgentAdapterRegistry` 校验；`listAgents`；`delegateTask` 的 `agent:'DSH'` 归一化结果、`session_id` 转发、未知适配器与空 input 错误；`delegated_run` 参数 schema 与 handler 转发/校验；服务端 `GET /api/agents` 与 `/api/tools` 中 `delegated_run` 参数；CLI `spa agents` 与 `--help` |
 | `tests/features.test.js` | 6 | 记忆提案/批准/冲突替换/拒绝；Agent `fs_write` 任务核验通过；Shell 非零退出码触发自动修复后仍 `TASK_UNVERIFIED`；重复工具调用停滞检测 `STALLED` + `task_stalled`；系统提示列出技能、`skill_load` 注入正文与使用计数；服务端提案列表/批准/拒绝路由与 404 |
 
 ### 10.2 运行结果与命令
 
-在 Windows 11 + Node `v26.13.0` 上实测（P2 增量）：`npm test`（`node --test --test-concurrency=4`）→ **355 tests, 353 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 20s；`npm run verify` 静态自检与测试全部通过（需确保仓库内没有未跟踪的临时目录，例如 `.tmp/` 会被静态扫描计入）。此前 P1 基线为 276 项（274 通过、2 跳过），v0.1.0 基线为 117 项。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo` 与 `npm run demo:serve` 正常；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
+在 Windows 11 + Node `v26.13.0` 上实测（多 Agent 适配器 Phase 1 增量）：`npm test`（`node --test --test-concurrency=4`）→ **378 tests, 376 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 19s；`npm run verify` 静态自检与测试全部通过（需确保仓库内没有未跟踪的临时目录，例如 `.tmp/` 会被静态扫描计入）。此前 P2 基线为 355 项（353 通过、2 跳过），P1 基线为 276 项（274 通过、2 跳过），v0.1.0 基线为 117 项。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo` 与 `npm run demo:serve` 正常；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
 
 ### 10.3 已知限制
 
@@ -817,6 +828,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 29 个测试文件（共 355 个用例；Windows 实测 353 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 30 个测试文件（共 378 个用例；Windows 实测 376 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

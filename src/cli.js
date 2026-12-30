@@ -27,6 +27,8 @@ import { createProvider } from './providers/index.js';
 import { ToolRegistry, createBuiltinTools } from './tools/index.js';
 import { McpManager } from './mcp/client.js';
 import { Agent } from './core/agent.js';
+import { listAgents, createAgentRegistry } from './agents/index.js';
+import { registerDelegatedRunTool } from './agents/tool.js';
 import { startServer } from './server/index.js';
 import { SkillStore } from './skills/index.js';
 import {
@@ -225,6 +227,23 @@ async function openRuntime({ home, connectMcp = false, configOverride = null } =
       }
       return cache.get(key);
     };
+    // Multi-agent delegation: expose delegated_run (built-in spa worker / external CLI adapters).
+    try {
+      const delegator = await import('./core/delegator.js');
+      if (typeof delegator.delegateTask === 'function') {
+        registerDelegatedRunTool({
+          registry,
+          config,
+          memory,
+          skills,
+          workspace: config.agent.workspace,
+          delegateTaskFn: delegator.delegateTask,
+          agentRegistry: createAgentRegistry({ config, env: process.env }),
+          resolveProvider: (name) => getProvider(name),
+          source: 'cli',
+        });
+      }
+    } catch { /* delegation is optional; CLI still boots */ }
     const close = async () => {
       try { await mcpManager?.closeAll(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
@@ -284,6 +303,7 @@ function printHelp() {
   out('');
   out(bold('工具与会话'));
   out('  spa tools                    列出内置工具与 MCP 工具');
+  out('  spa agents                   列出多 Agent 适配器（spa 内置 / dsh 外部 CLI）');
   out('  spa task list | show <id> | resume <id>   查看/恢复可中断续跑的任务');
   out('  spa skills list | show <name> | create <name> --description <描述> [--body <正文>]');
   out('  spa skills update <name> | remove <name> | import <路径...> | record <name> --ok|--fail');
@@ -1182,6 +1202,21 @@ async function cmdTools(flags) {
   }
 }
 
+async function cmdAgents(flags) {
+  const config = loadConfig({ home: flags.home || resolveHome(), env: process.env });
+  const agents = await listAgents({ config, env: process.env });
+  out(bold(`多 Agent 适配器（${agents.length}）`));
+  for (const a of agents) {
+    const status = a.available ? green('可用') : yellow('不可用');
+    const kindTag = a.kind === 'external-cli' ? dim(' [CLI]') : dim(' [内置]');
+    out(`  ${bold(String(a.id).padEnd(5))} ${status}${kindTag}  ${a.label || a.id}`);
+    if (a.description) out(dim(`          ${truncate(a.description, 120)}`));
+    if (a.command) out(dim(`          命令：${a.command}${a.resolvedPath ? ' → ' + a.resolvedPath : ''}`));
+    if (a.permissionMode) out(dim(`          权限：${a.permissionMode} · 审批策略：${a.approvalPolicy || 'never'}`));
+    if (a.reason) out(dim(`          ${truncate(a.reason, 160)}`));
+  }
+}
+
 async function cmdIngest(positional, flags) {
   const paths = positional.filter((p) => typeof p === 'string' && p.trim());
   if (!paths.length) {
@@ -1585,6 +1620,9 @@ async function main() {
       break;
     case 'tools':
       await cmdTools(flags);
+      break;
+    case 'agents':
+      await cmdAgents(flags);
       break;
     case 'skills':
     case 'skill':
