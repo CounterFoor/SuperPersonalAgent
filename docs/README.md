@@ -41,7 +41,7 @@
 ## 贡献与验证
 
 ```powershell
-npm test          # 共 30 个测试文件 378 项（376 通过、2 项平台专用用例跳过、0 失败）
+npm test          # 共 31 个测试文件 381 项（macOS 实测 379 通过、2 项平台专用用例跳过、0 失败）
 npm run verify    # 完整测试 + 静态自检（文件、脚本、CLI、语法、路由、链接、截图、泄漏扫描）
 npm run demo      # 离线单次演示（mock 模型 + time_now）
 npm run test:ui   # 真实 Electron 端到端冒烟（需图形会话）

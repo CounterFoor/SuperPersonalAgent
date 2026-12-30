@@ -598,6 +598,8 @@ stateDiagram-v2
 
 `desktop/main.cjs`（CJS，根包为 ESM）与 `desktop/preload.cjs`；`package.json` `"desktop": "electron desktop/main.cjs"`，`src/cli.js cmdDesktop` 通过 `createRequire(import.meta.url)('electron')` 找到可执行文件并 spawn `desktop/main.cjs`（`--smoke` 会设置 `SPA_SMOKE=1`）。
 
+**独立 macOS App（`npm run build:app`）**：`scripts/build-app.mjs` 复用 `node_modules/electron/dist/Electron.app`，复制为 `dist/SPA.app` 后改名为 `SPA`、Bundle ID `com.spa.desktop`、图标由 `desktop/main.cjs` 的托盘图标生成；`Contents/Resources/app` 只包含 `package.json`（补 `main: "desktop/main.cjs"`）、`LICENSE`、`desktop/`、`src/` 与 `package-lock.json` 中标记为生产依赖的顶层包（当前 31 个，`imapflow`/`mailparser` 等；不含 Electron/devDependencies）。`Contents/MacOS/Electron` 改名为 `SPA.bin`，入口 `Contents/MacOS/SPA` 是 `#!/bin/sh` 启动脚本，先 `unset ELECTRON_RUN_AS_NODE` 再 `exec SPA.bin "$@"`——DSH/Electron 系终端会导出 `ELECTRON_RUN_AS_NODE=1`，`open` 继承该变量会让 Electron 以纯 Node 模式静默退出，启动脚本规避了这一点，使 App 从访达、聚焦或外部终端启动都独立运行。最后 `codesign --force --deep --sign -` 做 ad-hoc 签名（未公证，仅本机使用）；`tests/app_bundle.test.js` 验证生产依赖筛选、载荷暂存与脚本静态接线。`dist/` 被 `.gitignore` 忽略，不随仓库分发二进制。
+
 ### 8.1 主进程生命周期
 
 1. 模块加载时，非 smoke 模式调用 `app.requestSingleInstanceLock()`；未获锁则 `app.quit()`，已运行实例收到 `second-instance` 时 `showWindow()`。
@@ -720,6 +722,8 @@ stateDiagram-v2
 
 在 Windows 11 + Node `v26.13.0` 上实测（多 Agent 适配器 Phase 1 增量）：`npm test`（`node --test --test-concurrency=4`）→ **378 tests, 376 pass, 0 fail, 2 skipped**（跳过项为 POSIX 专用的权限断言），约 19s；`npm run verify` 静态自检与测试全部通过（需确保仓库内没有未跟踪的临时目录，例如 `.tmp/` 会被静态扫描计入）。此前 P2 基线为 355 项（353 通过、2 跳过），P1 基线为 276 项（274 通过、2 跳过），v0.1.0 基线为 117 项。`npm run test:ui`（真实 Electron 渲染进程 + mock SSE + 审批点击）通过；`npm run demo` 与 `npm run demo:serve` 正常；`node --check` 覆盖 `desktop/main.cjs`、`desktop/preload.cjs`、`src/web/app.js` 与 `scripts/ui-smoke*.cjs`。测试全部离线、使用本地 mock 服务器与临时目录。
 
+在 macOS arm64 + Node `v24.24.0` 上实测（独立 App 打包增量）：修复 `tests/agents.test.js` 的 `samePath` 为 `fs.realpathSync.native` 规范化后，`npm test` → **381 tests, 379 pass, 0 fail, 2 skipped**（跳过项为 Windows 专用断言），`npm run verify` 静态自检与测试全部通过；`npm run build:app` 生成 `dist/SPA.app`（约 265 MB），`SPA_SMOKE=1 dist/SPA.app/Contents/MacOS/SPA` 在继承 `ELECTRON_RUN_AS_NODE=1` 的环境下仍输出 `SPA_DESKTOP_READY` 并退出 0；`open -n dist/SPA.app` 启动后常驻并监听随机 `127.0.0.1` 端口。
+
 ### 10.3 已知限制
 
 - **本地认证缺失（历史）**：本地 HTTP 服务靠 loopback Host、精确同源 Origin、Fetch Metadata 与 JSON Content-Type 阻止浏览器跨源/DNS rebinding；P1 起远程访问必须经 E2EE 网关（设备配对 + 邀请校验 + 只转发密文的中转），但本机进程仍可直接调用 loopback `/api/*`，本地接口没有 token 认证。
@@ -731,7 +735,7 @@ stateDiagram-v2
 - **push 通道与 P2 定时器**：P1 远程网关使用 WebSocket 推送事件（`chat.event`/`run.finished`/`run.error`）；P2 起 `spa serve` 进程内新增 Dreaming 与 Proactive 的 `setInterval` 定时器（默认关闭，`unref()`，`close()` 清理），进程退出即停止且不跨重启恢复进行中的派发；Proactive 只写入待确认提案、不自动执行工具，SSE `proactive_suggestion` 推送尚未实现（Web 通过手动刷新/操作）；Trigger 的 Slow Path 通过后台 `Agent` 运行，不跨重启恢复。
 - **P2 数据与边界**：`memory.relations` 默认开启（保持旧自动 `similar` 链接兼容；旧的 `'related'` 关系仍可读写但不产生新审计）；`memory.dreaming`、`agent.proactive`、`triggers` 默认关闭；Dreaming/Proactive 需要可用模型 Provider，配置与运行均可由 `/api/features/config` 与 Web「智能功能」面板操作，但 Web 面板只有静态/纯函数测试，未做真实浏览器点击端到端验证；`closed` 记忆状态不参与默认活跃列表。
 - **历史加载有上限**：`MemoryStore.getMessages()` 默认最多 200 条，超长会话需依赖滚动摘要与 compaction；P1 起链接扩展已接入证据检索/主循环。
-- **平台验证不均**：Windows 11 已实测 CLI/服务端/真实 Electron；P1 移动端 H5 仅构建成功，iOS/HarmonyOS/Android 原生未真机构建，真实远程模型/真机网络未测；macOS/Linux 只做代码路径级兼容（POSIX 权限/进程组测试在非 Windows 才运行，本机被跳过），全局热键、托盘、失焦隐藏在真机桌面未自动化验证；真实远程 LLM API 未用密钥测试（OpenAI 兼容与 Anthropic 协议用本地 mock 验证）。
+- **平台验证不均**：Windows 11 已实测 CLI/服务端/真实 Electron；P1 移动端 H5 仅构建成功，iOS/HarmonyOS/Android 原生未真机构建，真实远程模型/真机网络未测；macOS arm64 已实测自动化测试、独立 App 打包与启动，Linux 只做代码路径级兼容（POSIX 权限/进程组测试在非 Windows 才运行），全局热键、托盘点击、失焦隐藏在真机桌面仍未自动化验证；真实远程 LLM API 未用密钥测试（OpenAI 兼容与 Anthropic 协议用本地 mock 验证）。
 - **外部工具与 MCP**：MCP 子进程继承整个环境变量，会读取其中凭据；MCP 输出只限制缓冲（4 MiB stdout 行），单次返回文本本身未设独立上限；工具与 MCP 结果进入模型上下文前只有输出截断（`tools.maxOutputChars`）。
 - **孤儿进程残余**：`shell_exec` 超时/取消会终止进程树，但若命令在后台启动分离进程并在 shell 返回后继续存活，当前未用 Windows Job Object 约束；这属于已记录残余风险。
 
@@ -828,6 +832,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 30 个测试文件（共 378 个用例；Windows 实测 376 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 31 个测试文件（共 381 个用例；macOS 实测 379 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`tests/app_bundle.test.js` 覆盖独立 App 打包的依赖筛选、载荷复制与启动脚本；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

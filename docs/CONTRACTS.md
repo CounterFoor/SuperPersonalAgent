@@ -18,7 +18,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 | 核心 | `src/core/agent.js` | Agentic Loop、系统提示、记忆注入、审批桥、会话持久化、压缩、自动提取 |
 | 服务 | `src/server/index.js` | 本地 HTTP + SSE API、静态资源、run/审批编排 |
 | Web UI | `src/web/{index.html,styles.css,app.js,message-queue.js,favicon.svg}` | 无构建、无 CDN 的中文 SPA（`app.js` 为 ES module） |
-| 桌面 | `desktop/{main.cjs,preload.cjs}` | Electron 无边框悬浮窗、热键、托盘、失焦隐藏 |
+| 桌面 | `desktop/{main.cjs,preload.cjs}`、`scripts/build-app.mjs` | Electron 无边框悬浮窗、热键、托盘、失焦隐藏；`npm run build:app` 打包独立 macOS 应用 `dist/SPA.app` |
 | CLI | `src/cli.js` | `init / ask / chat / serve / doctor / memory / profile / sessions / tools / ingest / mcp / desktop` 等命令 |
 
 ## 1. 全局约定
@@ -356,7 +356,8 @@ await client.close();
 - 无边框 `BrowserWindow`（来自 `config.ui` 的尺寸，最小约 420×560，`show:false`、`skipTaskbar:true`、`alwaysOnTop`、`backgroundColor:'#0b0f14'`、`contextIsolation:true`、`nodeIntegration:false`、`sandbox:true`、preload）；加载 `${url}/?desktop=1`。`setWindowOpenHandler` 只允许 http(s) 外链交给系统浏览器，其余拒绝；`will-navigate` 仅允许本地 URL。
 - 系统集成：`globalShortcut` 注册热键（默认 `CommandOrControl+Shift+Space`）切换显示/隐藏；托盘图标（`desktop/assets/`）与菜单（显示/隐藏、新会话提示、退出）；失焦隐藏（`hideOnBlur` 且未置顶/图钉时）；`ipcMain.handle('spa:get-info') → { version, platform, hotkey, alwaysOnTop }`；`spa:hide`、`spa:toggle-pin`、`spa:quit`（HTTP 客户端用 `POST /api/sessions` 新建会话）。macOS 上由 `syncDockVisibility()` 按 `config.ui.showInDock` 调用 `app.dock.show()/hide()`（默认隐藏，仅托盘 + 热键；`true` 时在 Dock 常驻并可点 Dock 图标唤回）并处理 `activate`；关闭窗口只隐藏，托盘退出才结束服务；退出时清理热键、托盘、服务器。
 - `preload.cjs` 通过 `contextBridge.exposeInMainWorld('spaDesktop', { isDesktop:true, platform, hide(), togglePin(), quit(), getInfo() })` 暴露最小 API。
-- `SPA_SMOKE=1` 时在 `did-finish-load` 后输出 `SPA_DESKTOP_READY <url>`，短暂延迟后以退出码 0 干净退出；`scripts/ui-smoke.cjs` 在此基础上驱动真实窗口完成「发送 → 审批 → 写文件 → 最终回答」检查。启动 Electron 时须确保未继承 `ELECTRON_RUN_AS_NODE=1`。
+- `npm run build:app`（`scripts/build-app.mjs`，仅 macOS）：把 Electron 运行时复制为 `dist/SPA.app`，改 `CFBundleName/CFBundleDisplayName/CFBundleExecutable` 为 `SPA`、Bundle ID 为 `com.spa.desktop`，用 `desktop/main.cjs` 中的托盘图标生成 `spa.icns`；在 `Contents/Resources/app` 暂存 `package.json`（补 `main: "desktop/main.cjs"`）、`LICENSE`、`desktop/`、`src/` 与按 `package-lock.json` 筛选出的顶层生产依赖（跳过 `dev`/`optional` 与嵌套项），移除 `default_app.asar` 与 `ElectronAsarIntegrity`；把真实可执行文件改名为 `MacOS/SPA.bin`，`MacOS/SPA` 为启动脚本（`unset ELECTRON_RUN_AS_NODE` 后 `exec SPA.bin`，避免被外部终端/IDE 的 `ELECTRON_RUN_AS_NODE=1` 误当作纯 Node 进程而静默退出）；最后 ad-hoc 签名（`codesign --force --deep --sign -`）。安装时用 `ditto dist/SPA.app /Applications/SPA.app`，之后可从访达/聚焦/Dock 直接启动，无需终端。脚本可执行单元测试 `tests/app_bundle.test.js`。
+- `SPA_SMOKE=1` 时在 `did-finish-load` 后输出 `SPA_DESKTOP_READY <url>`，短暂延迟后以退出码 0 干净退出；`scripts/ui-smoke.cjs` 在此基础上驱动真实窗口完成「发送 → 审批 → 写文件 → 最终回答」检查。开发方式 `npm run desktop` 启动 Electron 时须确保未继承 `ELECTRON_RUN_AS_NODE=1`；独立 App 的启动脚本已自动清除该变量。
 
 ## 10. Agent 主循环（`src/core/agent.js`）
 
@@ -372,7 +373,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限 + 多 Agent 适配器（`tests/agents.test.js`，23 项）共 30 个测试文件、378 个用例（Windows 实测 376 通过、2 项 POSIX 专用用例跳过、0 失败；macOS/Linux 实测 376 通过、2 项 Windows 专用用例跳过、0 失败；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`、`tests/agents.test.js`；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限 + 多 Agent 适配器（`tests/agents.test.js`，23 项）+ 独立 App 打包（`tests/app_bundle.test.js`，3 项）共 31 个测试文件、381 个用例（macOS 实测 379 通过、2 项 Windows 专用用例跳过、0 失败；Windows 预期 379 通过、2 项 POSIX 专用用例跳过；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`、`tests/agents.test.js`、`tests/app_bundle.test.js`；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

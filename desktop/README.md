@@ -11,6 +11,17 @@ npm run desktop
 
 需要 Node.js >= 22.13。首次安装会下载 Electron 二进制（devDependency）；若网络不可达，可设置 `ELECTRON_MIRROR` 后重试。若 Electron 无法安装，可使用等价的 Web 模式 `npm run serve`（见根 [README](../README.md)）。
 
+### 独立 macOS App（推荐日常使用）
+
+```bash
+npm install
+npm run build:app                       # 生成 dist/SPA.app
+ditto dist/SPA.app /Applications/SPA.app
+open /Applications/SPA.app              # 或从访达 / 聚焦 / Dock 点击
+```
+
+`npm run build:app`（`scripts/build-app.mjs`，无新增依赖）把 Electron 运行时、`desktop/`、`src/`、`LICENSE` 和按 `package-lock.json` 筛出的生产依赖打包为自包含的 `dist/SPA.app`（Bundle ID `com.spa.desktop`，图标取自桌面托盘图标，ad-hoc 签名）。启动脚本 `Contents/MacOS/SPA` 会清除 `ELECTRON_RUN_AS_NODE` 后启动 `SPA.bin`，因此无论从访达、聚焦还是带 `ELECTRON_RUN_AS_NODE=1` 的终端/IDE 启动，都会运行完整桌面应用而不是静默退出。安装后将由系统 LaunchServices 独立运行，不依赖开发终端、`npm run serve` 或后台作业；数据目录仍默认 `~/.spa`（`SPA_HOME` 可覆盖），与 CLI/Web 共享，首次启动自动初始化。已在本机 macOS arm64 上实测打包、`SPA_SMOKE=1 dist/SPA.app/Contents/MacOS/SPA`、`open -n dist/SPA.app` 与安装到 `/Applications/SPA.app` 后启动并监听本地回环端口。该包为 ad-hoc 签名、未公证，仅建议本机使用；`dist/` 不提交到仓库。
+
 - `SPA_HOME`：指定 SPA 数据目录（默认 `~/.spa`）。
 - `SPA_SMOKE`：自动化冒烟模式。页面加载完成后输出 `SPA_DESKTOP_READY <url>`，约 1.2 秒后优雅退出（exit code 0），跳过单实例锁与全局快捷键注册。
 

@@ -26,6 +26,7 @@
     "ask": "node src/cli.js ask",
     "serve": "node src/cli.js serve",
     "desktop": "electron desktop/main.cjs",
+    "build:app": "node scripts/build-app.mjs",
     "doctor": "node src/cli.js doctor",
     "test": "node --test --test-concurrency=4",
     "test:ui": "node scripts/ui-smoke.cjs",

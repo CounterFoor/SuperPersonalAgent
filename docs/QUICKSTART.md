@@ -188,9 +188,10 @@ npm run serve
 
 ```bash
 npm run desktop
+npm run build:app   # macOS：打包独立 dist/SPA.app（复制到 /Applications 后可双击启动，无需终端）
 ```
 
-默认全局热键 `CommandOrControl+Shift+Space`（Windows/Linux `Ctrl+Shift+Space`，macOS `Cmd+Shift+Space`）呼出/隐藏；托盘菜单可显示/隐藏与退出。窗口失焦自动隐藏，点击图钉可置顶。若 Electron 二进制未安装，请先 `npm install`，或直接使用 Web 模式。桌面悬浮窗已在 Windows 11 上通过真实 Electron 端到端冒烟测试（`npm run test:ui`，见 [UI_SMOKE.md](UI_SMOKE.md)）；macOS / Linux 真机尚未实测。
+默认全局热键 `CommandOrControl+Shift+Space`（Windows/Linux `Ctrl+Shift+Space`，macOS `Cmd+Shift+Space`）呼出/隐藏；托盘菜单可显示/隐藏与退出。窗口失焦自动隐藏，点击图钉可置顶。若 Electron 二进制未安装，请先 `npm install`，或直接使用 Web 模式。桌面悬浮窗已在 Windows 11 上通过真实 Electron 端到端冒烟测试（`npm run test:ui`，见 [UI_SMOKE.md](UI_SMOKE.md)）；macOS arm64 已实测 `npm run build:app` 打包、`SPA_SMOKE` 与 `open /Applications/SPA.app` 独立启动，全局热键/托盘点击的实际按键交互未自动化验证；Linux 真机尚未实测。独立 App 的数据目录默认 `~/.spa`（可用 `SPA_HOME` 覆盖），详见 [desktop/README.md](../desktop/README.md)。
 
 ## 常见问题
 
@@ -271,7 +272,7 @@ SPA_HOME=/tmp/spa-test npm run doctor
 ### 测试命令怎么跑？
 
 ```bash
-npm test                      # 全部自动化测试（无需网络或 API Key；当前 378 项：376 通过、2 项平台专用用例跳过、0 失败）
+npm test                      # 全部自动化测试（无需网络或 API Key；当前 381 项：macOS 实测 379 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                # 同上，带汇总输出
 npm run test:ui               # 真实 Electron 端到端冒烟（需图形显示；Linux 无显示环境会明确跳过，退出码 2）
 npm run demo                  # 离线 mock 模型单次演示（time_now 工具调用）

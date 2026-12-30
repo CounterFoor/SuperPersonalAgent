@@ -101,6 +101,7 @@ const requiredFiles = [
   'desktop/preload.cjs',
   'desktop/README.md',
   'scripts/demo.mjs',
+  'scripts/build-app.mjs',
   'scripts/ui-smoke.cjs',
   'scripts/ui-smoke-main.cjs',
   'scripts/verify.mjs',
@@ -134,7 +135,7 @@ for (const file of requiredFiles) {
 
 if (pkg) {
   const scripts = pkg.scripts || {};
-  for (const name of ['start', 'init', 'ask', 'serve', 'desktop', 'doctor', 'test', 'test:ui', 'demo', 'demo:serve', 'verify']) {
+  for (const name of ['start', 'init', 'ask', 'serve', 'desktop', 'build:app', 'doctor', 'test', 'test:ui', 'demo', 'demo:serve', 'verify']) {
     check(typeof scripts[name] === 'string' && scripts[name].length > 0, `package.json script missing: ${name}`);
   }
   check(pkg.type === 'module', 'package.json must declare "type": "module"');
