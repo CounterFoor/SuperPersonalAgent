@@ -121,6 +121,37 @@ export function defaultConfig() {
         maxOutputChars: 12000,
       },
     },
+    computer: {
+      enabled: false,
+      helperPath: '',
+      timeoutMs: 30000,
+    },
+    browser: {
+      enabled: false,
+      headless: true,
+      executablePath: '',
+      userDataDir: '',
+      chromeArgs: [],
+      timeoutMs: 30000,
+    },
+    voice: {
+      enabled: true,
+      language: 'zh',
+      asr: {
+        engine: 'whisper.cpp',
+        binary: 'whisper-cli',
+        model: '',
+        ffmpeg: 'ffmpeg',
+        timeoutMs: 120000,
+      },
+      tts: {
+        engine: 'piper',
+        binary: 'piper',
+        model: '',
+        voice: '',
+        timeoutMs: 120000,
+      },
+    },
     mcp: { servers: {} },
     ui: {
       hotkey: 'CommandOrControl+Shift+Space',

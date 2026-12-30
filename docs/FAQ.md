@@ -152,7 +152,14 @@ DeepSeek、OpenRouter、vLLM、LM Studio 等任何兼容 `/chat/completions` 与
 
 ### 内置有哪些工具？
 
-共 21 个内置工具：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`（支持 `run_in_background`）、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`profile_patch`、`ingest_path`、`skill_list`、`skill_load`、`job_output`、`job_list`、`job_kill`；另有 4 个只读邮件工具 `email_accounts`、`email_list`、`email_read`、`email_search`（无邮件账户配置时不产生副作用，工具仍可见）。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+共 21 个内置工具：`fs_read`、`fs_write`、`fs_list`、`fs_search`、`shell_exec`（支持 `run_in_background`）、`http_fetch`、`time_now`、`clipboard_read`、`clipboard_write`、`memory_search`、`memory_remember`、`memory_forget`、`profile_set`、`profile_get`、`profile_patch`、`ingest_path`、`skill_list`、`skill_load`、`job_output`、`job_list`、`job_kill`；另有 4 个只读邮件工具 `email_accounts`、`email_list`、`email_read`、`email_search`（无邮件账户配置时不产生副作用，工具仍可见）。默认关闭的可选工具：`computer.enabled:true` 注册 12 个 `desktop_*` 工具（macOS 辅助程序），`browser.enabled:true` 注册 7 个 `browser_*` 工具（本机 Chrome CDP）。完整参数与行为见 [CONTRACTS.md §5](CONTRACTS.md#5-工具系统srctools)。
+
+### 如何开启桌面 / 浏览器操控与语音协作？
+
+- 桌面操控：`config.json` 设置 `"computer": {"enabled": true}`；macOS 首次使用会按需用 `swiftc` 编译 `native/macos/SPAComputer.swift`（需 Xcode Command Line Tools），并在「系统设置 → 隐私与安全性」授予辅助功能与屏幕录制权限（可用 `desktop_check_permissions` 检查/请求）。默认关闭，启用后模型可调用 `desktop_*` 工具操作本机应用；所有危险操作仍走审批。
+- 浏览器操控：设置 `"browser": {"enabled": true}`；SPA 自动查找本机 Chrome/Chromium（或通过 `browser.executablePath` / `SPA_CHROME_PATH` 指定），使用临时 profile 启动并经 CDP 执行导航、快照、点击、输入、按键、截图与关闭（`browser_*` 工具）。默认关闭。
+- 语音：设置 `voice.asr.model`（whisper.cpp 的 ggml 模型路径）与 `voice.tts.model`（Piper 模型路径），确保本机已安装并可用 `ffmpeg`、`whisper-cli`、`piper`（路径可由 `voice.asr.binary/ffmpeg`、`voice.tts.binary` 指定）。Web/桌面输入框的麦克风按钮录音后经 `/api/voice/transcribe` 转写并自动发送，每条回答的朗读按钮经 `/api/voice/speak` 合成播放；`GET /api/voice/status` 可检查可用性与缺失原因。未配置模型或缺少二进制时 `available:false`，不会静默失败。
+- 当前验证边界：桌面辅助程序已在本机编译并验证权限检查与应用列表（测试机未授予辅助功能/屏幕录制，因此未实测真实点击/输入/截屏）；浏览器已在真实 Chrome 上验证启动、导航、快照与关闭；真实 `whisper-cli`/`piper`/`ffmpeg` 与模型本机未安装，语音引擎调用仅由 hermetic 测试覆盖。
 
 ### 如何让它读取我的多个邮箱？
 
@@ -203,7 +210,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 
 ### 桌面端在 macOS 上需要额外授权吗？
 
-全局热键/辅助功能、托盘、通知等在 macOS 上可能需要用户在「系统设置 → 隐私与安全性」中授权；本项目在 Windows 11 上完成了自动化实测，macOS 只做过代码路径与条件测试，尚未真机验证这些系统集成。
+全局热键/辅助功能、托盘、通知等在 macOS 上可能需要用户在「系统设置 → 隐私与安全性」中授权；本项目在 Windows 11 上完成了自动化实测，macOS 已实测独立 App 打包与启动，但全局热键、托盘点击、失焦隐藏等系统集成仍未做按键级自动化验证。启用桌面操控（`computer.enabled`）时还需要辅助功能与屏幕录制权限，可用 `desktop_check_permissions` 检查或请求授权；系统设置授权后可能需要重启 SPA 生效。
 
 ## 故障排查与开发
 
@@ -223,7 +230,7 @@ Windows 上 `npx` 等 `.cmd` 会由 shell 启动。重启后 MCP 工具以 `mcp_
 ### 如何运行测试或参与开发？
 
 ```powershell
-npm test              # 381 个测试（macOS 实测 379 通过、2 项平台专用用例跳过、0 失败）
+npm test              # 416 个测试（macOS 实测 414 通过、2 项平台专用用例跳过、0 失败）
 npm run verify        # 完整测试 + 静态自检（文件、脚本引用、CLI/版本、语法、路由、文档链接、截图、泄漏扫描）
 npm run demo          # 离线 mock 模型单次演示（默认调用 time_now）
 npm run demo:serve    # 离线 mock 模型常驻演示服务（浏览器打开打印的 URL，Ctrl+C 退出）

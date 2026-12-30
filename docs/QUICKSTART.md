@@ -272,7 +272,7 @@ SPA_HOME=/tmp/spa-test npm run doctor
 ### 测试命令怎么跑？
 
 ```bash
-npm test                      # 全部自动化测试（无需网络或 API Key；当前 381 项：macOS 实测 379 通过、2 项平台专用用例跳过、0 失败）
+npm test                      # 全部自动化测试（无需网络或 API Key；当前 416 项：macOS 实测 414 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                # 同上，带汇总输出
 npm run test:ui               # 真实 Electron 端到端冒烟（需图形显示；Linux 无显示环境会明确跳过，退出码 2）
 npm run demo                  # 离线 mock 模型单次演示（time_now 工具调用）

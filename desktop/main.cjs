@@ -3,7 +3,7 @@
 // Electron main process for SPA (CommonJS because root package.json has "type": "module").
 // Loads the ESM server/config modules via dynamic import().
 
-const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, globalShortcut, ipcMain, nativeImage, session, shell } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -331,6 +331,29 @@ function createWindow() {
   });
 }
 
+function isLocalServerUrl(target) {
+  if (!serverUrl || !target) return false;
+  try {
+    return new URL(target).origin === new URL(serverUrl).origin;
+  } catch {
+    return false;
+  }
+}
+
+// Only the bundled local SPA UI may request microphone access (voice input).
+// Every other permission request is denied; no remote content can reach this handler.
+function configurePermissions() {
+  const ses = session.defaultSession;
+  ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
+    const requestingUrl = details?.requestingUrl || webContents?.getURL?.() || '';
+    callback(permission === 'media' && isLocalServerUrl(requestingUrl));
+  });
+  ses.setPermissionCheckHandler((webContents, permission, requestingOrigin) => {
+    const origin = requestingOrigin || webContents?.getURL?.() || '';
+    return permission === 'media' && isLocalServerUrl(origin);
+  });
+}
+
 function registerIPC() {
   ipcMain.handle('spa:get-info', () => ({
     version,
@@ -392,6 +415,7 @@ async function boot() {
   version = loaded.version || readPackageVersion();
   registerIPC();
   await startLocalServer(loaded.home);
+  configurePermissions();
   createWindow();
   createTray();
   registerGlobalShortcut();

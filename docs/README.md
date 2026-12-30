@@ -5,7 +5,7 @@
 | [README（仓库首页）](../README.md) | 产品是什么、核心特性（含 P1、远程 E2EE 与移动端）、三张界面截图、快速开始、验证结果、平台状态、已知限制 |
 | [QUICKSTART.md](QUICKSTART.md) | 从零安装：Node、Ollama / 远程 API、CLI、Web、桌面悬浮窗、远程访问与移动端入口、首次工具调用与记忆检查、常见问题入口 |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | 架构总览、请求时序、记忆/检索、Agent 循环、P1 模块（Hooks/并行/作业/委派/Watchdog/审计统计）、远程 E2EE 安全模型、工具与安全边界、Provider、MCP、HTTP/SSE、桌面壳、事务与错误模型、配置、测试矩阵、S1–S22、ADR 设计决策、实现细节附录 |
-| [CONTRACTS.md](CONTRACTS.md) | 模块接口契约：Config、Memory/Embeddings/Consolidation、Providers、Tools（21 个内置工具 + 4 个只读邮件工具与 Hooks/denyRules/并行/审批审计）、MCP、HTTP API/SSE（含 stats/jobs/tasks/audit/asOf/cursor/并发 run/系统提示词/邮件）、远程 E2EE 协议与网关 RPC、Web UI、Desktop、Agent 主循环、验证命令 |
+| [CONTRACTS.md](CONTRACTS.md) | 模块接口契约：Config、Memory/Embeddings/Consolidation、Providers、Tools（21 个内置工具 + 4 个只读邮件工具 + 可选 12 个 `desktop_*` / 7 个 `browser_*` 工具与 Hooks/denyRules/并行/审批审计）、MCP、HTTP API/SSE（含 stats/jobs/tasks/audit/asOf/cursor/并发 run/系统提示词/邮件/voice）、远程 E2EE 协议与网关 RPC、Web UI、Desktop、Agent 主循环、验证命令 |
 | [SECURITY.md](SECURITY.md) | 威胁模型、数据流、本地服务防护、工具风险与审批（Hooks/denyRules）、远程 E2EE 安全模型与中转信任边界、密钥与数据库、提示词注入、供应链、审计、残余风险与报告漏洞 |
 | [SECURITY_REVIEW.md](SECURITY_REVIEW.md) | 发布前独立审查的 14 条发现（0 Critical / 0 High）、逐条修复与验证、PoC 方法、残余风险、后续建议 |
 | [FAQ.md](FAQ.md) | 实际使用问题：模型配置、记忆机制、审批、MCP、桌面热键、故障排查、数据备份、测试与已知限制 |
@@ -41,7 +41,7 @@
 ## 贡献与验证
 
 ```powershell
-npm test          # 共 31 个测试文件 381 项（macOS 实测 379 通过、2 项平台专用用例跳过、0 失败）
+npm test          # 共 36 个测试文件 416 项（macOS 实测 414 通过、2 项平台专用用例跳过、0 失败）
 npm run verify    # 完整测试 + 静态自检（文件、脚本、CLI、语法、路由、链接、截图、泄漏扫描）
 npm run demo      # 离线单次演示（mock 模型 + time_now）
 npm run test:ui   # 真实 Electron 端到端冒烟（需图形会话）

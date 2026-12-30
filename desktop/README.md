@@ -20,12 +20,18 @@ ditto dist/SPA.app /Applications/SPA.app
 open /Applications/SPA.app              # 或从访达 / 聚焦 / Dock 点击
 ```
 
-`npm run build:app`（`scripts/build-app.mjs`，无新增依赖）把 Electron 运行时、`desktop/`、`src/`、`LICENSE` 和按 `package-lock.json` 筛出的生产依赖打包为自包含的 `dist/SPA.app`（Bundle ID `com.spa.desktop`，图标取自桌面托盘图标，ad-hoc 签名）。启动脚本 `Contents/MacOS/SPA` 会清除 `ELECTRON_RUN_AS_NODE` 后启动 `SPA.bin`，因此无论从访达、聚焦还是带 `ELECTRON_RUN_AS_NODE=1` 的终端/IDE 启动，都会运行完整桌面应用而不是静默退出。安装后将由系统 LaunchServices 独立运行，不依赖开发终端、`npm run serve` 或后台作业；数据目录仍默认 `~/.spa`（`SPA_HOME` 可覆盖），与 CLI/Web 共享，首次启动自动初始化。已在本机 macOS arm64 上实测打包、`SPA_SMOKE=1 dist/SPA.app/Contents/MacOS/SPA`、`open -n dist/SPA.app` 与安装到 `/Applications/SPA.app` 后启动并监听本地回环端口。该包为 ad-hoc 签名、未公证，仅建议本机使用；`dist/` 不提交到仓库。
+`npm run build:app`（`scripts/build-app.mjs`，无新增依赖）把 Electron 运行时、`desktop/`、`src/`、`native/`（macOS 桌面辅助程序 Swift 源码）、`LICENSE` 和按 `package-lock.json` 筛出的生产依赖打包为自包含的 `dist/SPA.app`（Bundle ID `com.spa.desktop`，图标取自桌面托盘图标，ad-hoc 签名；Info.plist 声明 `NSMicrophoneUsageDescription`）。启动脚本 `Contents/MacOS/SPA` 会清除 `ELECTRON_RUN_AS_NODE` 后启动 `SPA.bin`，因此无论从访达、聚焦还是带 `ELECTRON_RUN_AS_NODE=1` 的终端/IDE 启动，都会运行完整桌面应用而不是静默退出。安装后将由系统 LaunchServices 独立运行，不依赖开发终端、`npm run serve` 或后台作业；数据目录仍默认 `~/.spa`（`SPA_HOME` 可覆盖），与 CLI/Web 共享，首次启动自动初始化。已在本机 macOS arm64 上实测打包、`SPA_SMOKE=1 dist/SPA.app/Contents/MacOS/SPA`、`open -n dist/SPA.app` 与安装到 `/Applications/SPA.app` 后启动并监听本地回环端口。该包为 ad-hoc 签名、未公证，仅建议本机使用；`dist/` 不提交到仓库。
 
 - `SPA_HOME`：指定 SPA 数据目录（默认 `~/.spa`）。
 - `SPA_SMOKE`：自动化冒烟模式。页面加载完成后输出 `SPA_DESKTOP_READY <url>`，约 1.2 秒后优雅退出（exit code 0），跳过单实例锁与全局快捷键注册。
 
 安全上下文：`contextIsolation: true`、`nodeIntegration: false`、`sandbox: true`；预加载脚本只通过 `contextBridge` 暴露少量窗口控制（隐藏、退出、切换置顶），不暴露 Node API。页面只从本机回环地址加载，无远程内容、无 CDN。
+
+## 桌面操控、浏览器与语音
+
+- 桌面操控默认关闭：在 `config.json` 设置 `"computer": {"enabled": true}` 后，桌面/Web 会话会注册 12 个 `desktop_*` 工具；macOS 首次使用按需用 `swiftc` 编译 `native/macos/SPAComputer.swift`（需 Xcode Command Line Tools），需在「系统设置 → 隐私与安全性」授予辅助功能（鼠标/键盘/AX）与屏幕录制（截屏）权限，可用 `desktop_check_permissions` 检查或请求。独立 App 已包含该 Swift 源文件。
+- 浏览器操控默认关闭：设置 `"browser": {"enabled": true}` 后注册 7 个 `browser_*` 工具，通过本机 Chrome/Chromium 的 CDP 在临时 profile 中操作（自动探测或 `browser.executablePath` / `SPA_CHROME_PATH`）。
+- 语音：Web/桌面输入框提供麦克风与朗读按钮；在 `config.json` 的 `voice.asr.model` / `voice.tts.model` 配置模型，并确保 `ffmpeg`、`whisper-cli`、`piper` 可达。桌面壳仅对本机回环页面授予麦克风权限；未配置模型/二进制时状态接口会返回不可用及原因。
 
 ## 交互
 

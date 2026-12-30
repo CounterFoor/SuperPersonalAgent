@@ -1,6 +1,7 @@
 /* SPA Web UI — pure native ES2022, no dependencies */
 
 import { createMessageQueue } from './message-queue.js';
+import { createVoiceUi } from './voice.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -246,6 +247,7 @@ const state = {
 };
 
 const messageQueue = createMessageQueue();
+let voiceUi = null;
 
 const KIND_LABELS = {
   fact: '事实', preference: '偏好', profile: '档案', event: '事件',
@@ -1266,6 +1268,7 @@ function handleEvent(ev) {
       adoptSession(ev.sessionId);
       finishStream('done');
       refreshSessions();
+      try { voiceUi?.onAssistantDone(state.run?.text || ev.answer || ''); } catch { /* voice must never break chat */ }
       break;
     }
     case 'cancelled': {
@@ -1305,6 +1308,7 @@ async function sendMessage(text, { retry = false } = {}) {
     if (!retry && !state.streaming) flushMessageQueue();
     return;
   }
+  voiceUi?.stopSpeaking();
   if (state.streaming) {
     if (!retry) {
       enqueueMessage(message);
@@ -1356,6 +1360,7 @@ async function sendMessage(text, { retry = false } = {}) {
 async function stopRun() {
   if (!state.streaming || state.stopping) return;
   state.stopping = true;
+  voiceUi?.stopSpeaking();
   const token = state.streamToken;
   setRunStatus('正在停止…');
   const runId = state.runId;
@@ -3332,6 +3337,7 @@ async function init() {
   setupDesktop();
   setGreeting();
   bindEvents();
+  voiceUi = createVoiceUi({ sendMessage, toast });
   renderAccessToggle();
   updateComposerHint();
   try {

@@ -29,6 +29,8 @@ import { McpManager } from './mcp/client.js';
 import { Agent } from './core/agent.js';
 import { listAgents, createAgentRegistry } from './agents/index.js';
 import { registerDelegatedRunTool } from './agents/tool.js';
+import { registerBrowserTools } from './browser/tools.js';
+import { registerComputerTools } from './computer/index.js';
 import { startServer } from './server/index.js';
 import { SkillStore } from './skills/index.js';
 import {
@@ -205,6 +207,16 @@ async function openRuntime({ home, connectMcp = false, configOverride = null } =
     registry.registerMany(createBuiltinTools({ workspace: config.agent.workspace, memory, config }));
     const skills = new SkillStore({ dir: config.skills?.dir || path.join(root, 'skills') });
     try { await skills.init(); } catch { /* skills are optional */ }
+    let browserManager = null;
+    try {
+      const browserState = registerBrowserTools({ registry, config, env: process.env });
+      browserManager = browserState.manager || null;
+    } catch { /* browser control is optional; CLI still boots */ }
+    let computerDriver = null;
+    try {
+      const computerState = registerComputerTools({ registry, config, env: process.env });
+      computerDriver = computerState.driver || null;
+    } catch { /* desktop control is optional; CLI still boots */ }
     let mcpManager = null;
     if (connectMcp && config.mcp?.servers && Object.keys(config.mcp.servers).length > 0) {
       mcpManager = new McpManager({
@@ -246,6 +258,8 @@ async function openRuntime({ home, connectMcp = false, configOverride = null } =
     } catch { /* delegation is optional; CLI still boots */ }
     const close = async () => {
       try { await mcpManager?.closeAll(); } catch { /* ignore */ }
+      try { await browserManager?.close?.(); } catch { /* ignore */ }
+      try { await computerDriver?.close?.(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
     };
     return { config, memory, registry, skills, mcpManager, getProvider, close, home: root };

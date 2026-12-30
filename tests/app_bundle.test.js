@@ -35,6 +35,7 @@ test('stageAppPayload copies runtime files and production dependencies into Reso
     write(path.join(root, 'desktop', 'main.cjs'), "// main\n");
     write(path.join(root, 'desktop', 'preload.cjs'), "// preload\n");
     write(path.join(root, 'src', 'cli.js'), "// cli\n");
+    write(path.join(root, 'native', 'macos', 'SPAComputer.swift'), "// helper\n");
     write(path.join(root, 'node_modules', 'foo', 'package.json'), JSON.stringify({ name: 'foo', version: '1.0.0' }));
     write(path.join(root, 'node_modules', '@scope', 'bar', 'package.json'), JSON.stringify({ name: '@scope/bar', version: '2.0.0' }));
     write(path.join(root, 'node_modules', 'devtool', 'package.json'), JSON.stringify({ name: 'devtool', version: '1.0.0' }));
@@ -57,6 +58,7 @@ test('stageAppPayload copies runtime files and production dependencies into Reso
     assert.equal(JSON.parse(fs.readFileSync(path.join(appDir, 'package.json'), 'utf8')).main, 'desktop/main.cjs');
     assert.ok(fs.existsSync(path.join(appDir, 'desktop', 'main.cjs')));
     assert.ok(fs.existsSync(path.join(appDir, 'src', 'cli.js')));
+    assert.ok(fs.existsSync(path.join(appDir, 'native', 'macos', 'SPAComputer.swift')));
     assert.ok(fs.existsSync(path.join(appDir, 'LICENSE')));
     assert.ok(fs.existsSync(path.join(appDir, 'node_modules', 'foo', 'package.json')));
     assert.ok(fs.existsSync(path.join(appDir, 'node_modules', '@scope', 'bar', 'package.json')));

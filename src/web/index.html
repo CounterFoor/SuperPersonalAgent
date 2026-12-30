@@ -42,6 +42,8 @@
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4 2.8 19.5h18.4L12 4Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 10v4.5m0 2.7v.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
     <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m4.5 7.5 7.5 5.6 7.5-5.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></symbol>
     <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="m20 11.6-8.1 8.1a5 5 0 0 1-7.1-7.1l8.4-8.4a3.3 3.3 0 0 1 4.7 4.7l-8.3 8.3a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v2.5M9 20.5h6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></symbol>
+    <symbol id="i-speaker" viewBox="0 0 24 24"><path d="M4.5 9.5h3l4-3.2v11.4l-4-3.2h-3v-5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M15 9.2a4 4 0 0 1 0 5.6M17.6 6.6a7.7 7.7 0 0 1 0 10.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></symbol>
   </svg>
 
   <div id="app" class="app">
@@ -200,6 +202,12 @@
                     <button type="button" class="access-option" data-access="default" role="radio" aria-checked="true" title="默认权限（Default Access）：只读工具自动放行，其他工具调用前需要你批准">默认权限</button>
                     <button type="button" class="access-option" data-access="full" role="radio" aria-checked="false" title="完全权限（Full Access）：本对话中的工具调用不再逐个请求批准（拒绝规则与工作区边界仍然生效）">完全权限</button>
                   </div>
+                  <button id="btn-voice" class="voice-btn" type="button" title="语音输入" aria-label="语音输入" aria-pressed="false">
+                    <svg class="icon"><use href="#i-mic"></use></svg>
+                  </button>
+                  <button id="btn-voice-speak" class="voice-btn" type="button" title="自动朗读回复" aria-label="自动朗读回复" aria-pressed="false">
+                    <svg class="icon"><use href="#i-speaker"></use></svg>
+                  </button>
                   <button id="btn-stop" class="stop-btn" type="button" hidden title="停止生成" aria-label="停止生成">
                     <svg class="icon"><use href="#i-stop"></use></svg><span>停止</span>
                   </button>

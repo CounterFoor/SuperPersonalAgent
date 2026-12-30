@@ -41,6 +41,9 @@ import { McpManager } from '../mcp/client.js';
 import { Agent, buildSystemPrompt, makeCompleter } from '../core/agent.js';
 import { createAgentRegistry, listAgents } from '../agents/index.js';
 import { registerDelegatedRunTool } from '../agents/tool.js';
+import { createVoiceService } from '../voice/index.js';
+import { registerBrowserTools } from '../browser/tools.js';
+import { registerComputerTools } from '../computer/index.js';
 import { TriggerEngine, triggersConfig, renderPrompt } from '../core/triggers.js';
 import { SkillStore } from '../skills/index.js';
 import {
@@ -58,7 +61,7 @@ const DEFAULT_MOBILE_DIR = path.resolve(__dirname, '..', 'mobile');
 const PROFILE_BLOCKS = new Set(['human', 'persona', 'active_task', 'general']);
 const WEB_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
+  "img-src 'self' data:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; " +
   "base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 const MOBILE_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; connect-src * wss: https:; " +
@@ -113,6 +116,16 @@ class HttpError extends Error {
     this.name = 'HttpError';
     this.status = status;
   }
+}
+
+function voiceErrorToHttp(err) {
+  const code = String(err?.code || '');
+  const message = redactSecrets(err?.message || '语音处理失败');
+  if (code === 'BAD_REQUEST' || code === 'UNSUPPORTED_AUDIO_MIME') return new HttpError(400, message);
+  if (['VOICE_MODEL_NOT_CONFIGURED', 'UNSUPPORTED_VOICE_ENGINE', 'FFMPEG_NOT_FOUND'].includes(code)) {
+    return new HttpError(503, message);
+  }
+  return new HttpError(500, message);
 }
 
 function sendJson(res, status, body) {
@@ -645,6 +658,30 @@ export async function startServer(opts = {}) {
   try {
     registry.registerMany(createEmailTools({ config, env: process.env }));
   } catch { /* email tools are optional; server still boots */ }
+  let browserManager = null;
+  try {
+    const browserState = registerBrowserTools({
+      registry,
+      config,
+      env: process.env,
+      manager: opts.browserManager || null,
+    });
+    browserManager = browserState.manager || null;
+  } catch (err) {
+    if (!silent) console.warn(`[spa] Browser tools init failed: ${err?.message || err}`);
+  }
+  let computerDriver = null;
+  try {
+    const computerState = registerComputerTools({
+      registry,
+      config,
+      env: process.env,
+      driver: opts.computerDriver || null,
+    });
+    computerDriver = computerState.driver || null;
+  } catch (err) {
+    if (!silent) console.warn(`[spa] Desktop tools init failed: ${err?.message || err}`);
+  }
   let skills = opts.skills || null;
   if (!skills) {
     skills = new SkillStore({ dir: config.skills?.dir || path.join(home, 'skills') });
@@ -711,6 +748,7 @@ export async function startServer(opts = {}) {
     providerCache.set(key, provider);
     return provider;
   }
+  const voiceService = opts.voiceService || createVoiceService({ config, env: process.env });
 
   const activeRuns = new Map(); // runId -> { sessionId, controller, approvals, startedAt, provider, ... }
   const statsTracker = new StatsTracker();
@@ -2420,6 +2458,73 @@ export async function startServer(opts = {}) {
     }
 
     // --- Tools / audit ---
+    if (pathname === '/api/voice/status' && method === 'GET') {
+      const st = voiceService.status();
+      const enabled = Boolean(st.enabled);
+      const sttAvailable = enabled && Boolean(st.asr?.modelConfigured) && Boolean(st.asr?.binaryAvailable);
+      const ttsAvailable = enabled && Boolean(st.tts?.modelConfigured) && Boolean(st.tts?.binaryAvailable);
+      return sendJson(res, 200, {
+        ...st,
+        stt: {
+          ...(st.asr || {}),
+          available: sttAvailable,
+          reason: enabled
+            ? (!st.asr?.modelConfigured
+              ? '未配置 whisper.cpp 模型（voice.asr.model）'
+              : (!st.asr?.binaryAvailable ? `未找到 whisper.cpp 可执行文件（${st.asr?.binary || 'whisper-cli'}）` : ''))
+            : '语音功能未启用',
+        },
+        tts: {
+          ...(st.tts || {}),
+          available: ttsAvailable,
+          reason: enabled
+            ? (!st.tts?.modelConfigured
+              ? '未配置 Piper 模型（voice.tts.model）'
+              : (!st.tts?.binaryAvailable ? `未找到 Piper 可执行文件（${st.tts?.binary || 'piper'}）` : ''))
+            : '语音功能未启用',
+        },
+      });
+    }
+    if (pathname === '/api/voice/transcribe' && method === 'POST') {
+      const body = await readJsonBody(req, 36 * 1024 * 1024);
+      const audioB64 = typeof body.audio === 'string' ? body.audio.trim() : '';
+      if (!audioB64) throw new HttpError(400, 'audio 不能为空');
+      if (audioB64.length > 36 * 1024 * 1024 || !/^[A-Za-z0-9+/=\r\n]+$/.test(audioB64)) {
+        throw new HttpError(400, 'audio 必须是有效的 base64 音频');
+      }
+      const audio = Buffer.from(audioB64, 'base64');
+      if (audio.length === 0) throw new HttpError(400, 'audio 不能为空');
+      if (audio.length > 25 * 1024 * 1024) throw new HttpError(400, '音频过大（最大 25MB）');
+      const mimeType = typeof body.mimeType === 'string' && body.mimeType.trim() ? body.mimeType.trim() : 'audio/webm';
+      try {
+        const result = await voiceService.transcribe({ audio, mimeType });
+        return sendJson(res, 200, { text: String(result?.text ?? '') });
+      } catch (err) {
+        throw voiceErrorToHttp(err);
+      }
+    }
+    if (pathname === '/api/voice/speak' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const text = typeof body.text === 'string' ? body.text.trim() : '';
+      if (!text) throw new HttpError(400, 'text 不能为空');
+      if (text.length > 20000) throw new HttpError(400, 'text 过长（最多 20000 字符）');
+      try {
+        const result = await voiceService.synthesize({ text });
+        const audio = Buffer.isBuffer(result?.audio) ? result.audio : Buffer.from(result?.audio || []);
+        if (audio.length === 0) throw new HttpError(500, '语音合成返回空音频');
+        res.writeHead(200, {
+          'content-type': result?.mimeType || 'audio/wav',
+          'content-length': audio.length,
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(audio);
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
+        throw voiceErrorToHttp(err);
+      }
+      return undefined;
+    }
     if (pathname === '/api/tools' && method === 'GET') {
       return sendJson(res, 200, { tools: registry.list() });
     }
@@ -2634,6 +2739,8 @@ export async function startServer(opts = {}) {
       });
       closeJobs();
       try { await closeEmailClients(); } catch { /* ignore */ }
+      try { await browserManager?.close?.(); } catch { /* ignore */ }
+      try { await computerDriver?.close?.(); } catch { /* ignore */ }
     try { await mcpManager?.closeAll(); } catch { /* ignore */ }
       try { memory.close(); } catch { /* ignore */ }
     })();

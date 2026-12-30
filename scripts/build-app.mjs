@@ -62,7 +62,7 @@ export function stageAppPayload({ root = ROOT, resourcesDir } = {}) {
   if (!resourcesDir) throw new Error('resourcesDir is required');
   const appDir = path.join(resourcesDir, 'app');
   fs.mkdirSync(appDir, { recursive: true });
-  for (const name of ['package.json', 'LICENSE', 'desktop', 'src']) {
+  for (const name of ['package.json', 'LICENSE', 'desktop', 'src', 'native']) {
     const src = path.join(root, name);
     if (!fs.existsSync(src)) throw new Error(`missing app payload file: ${name}`);
     fs.cpSync(src, path.join(appDir, name), { recursive: true, dereference: false });
@@ -149,6 +149,7 @@ function patchPlist(plistPath, { version }) {
   set('CFBundleIdentifier', BUNDLE_ID);
   set('CFBundleShortVersionString', version);
   set('CFBundleVersion', version);
+  set('NSMicrophoneUsageDescription', 'SPA uses the microphone for local voice input (whisper.cpp).');
   run('plutil', ['-replace', 'CFBundleIconFile', '-string', 'spa.icns', plistPath], { allowFailure: true });
   // The bundled default_app.asar is removed; its integrity entry no longer applies.
   run('plutil', ['-remove', 'ElectronAsarIntegrity', plistPath], { allowFailure: true });

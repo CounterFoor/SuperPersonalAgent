@@ -21,7 +21,7 @@ npm run demo                   # 演示脚本
 npm run test:ui                # Electron/UI 冒烟（需要桌面环境）
 ```
 
-- 当前 `npm test` / `npm run verify` 共 381 项测试：Windows 上应为 379 通过、2 跳过（POSIX 权限断言），0 失败；macOS 实测 379 通过、2 跳过（Windows 专用断言，如 ADS 冒号路径），0 失败。
+- 当前 `npm test` / `npm run verify` 共 416 项测试：Windows 上预期 414 通过、2 跳过（POSIX 权限断言），0 失败（本次变更后未在 Windows 重跑）；macOS 实测 414 通过、2 跳过（Windows 专用断言，如 ADS 冒号路径），0 失败。
 - CI（`.github/workflows/ci.yml`）在 `ubuntu-latest`、`windows-latest`、`macos-15-intel`（x86_64）、`macos-15`（Apple Silicon arm64）上运行 `node --test --test-concurrency=2`。不要删除 arm64 任务；不要修改 macOS runner 的架构校验步骤。`mobile/` 的 H5 构建可用 `npm --prefix mobile run build:h5`（需先在 `mobile/` 安装依赖）；原生 App 构建不在 CI 内。
 
 ## 代码布局
@@ -33,6 +33,7 @@ npm run test:ui                # Electron/UI 冒烟（需要桌面环境）
 | `src/memory/` | SQLite 记忆库、混合检索（FTS5 + 哈希向量/远程 embedding）、consolidation（抽取/摘要/档案） |
 | `src/skills/index.js` | `SKILL.md` 技能库（`SkillStore`）与使用统计 |
 | `src/tools/` | `ToolRegistry`、内置工具（当前 21 个）、审批与路径边界 |
+| `src/computer/`、`src/browser/`、`src/voice/`、`native/` | 多端操控与语音：可选 macOS 桌面驱动（Swift 辅助程序，默认关闭）、可选 Chrome CDP 浏览器工具（默认关闭）、whisper.cpp/ffmpeg/piper 语音服务与 Web 语音控件 |
 | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与 `McpManager` |
 | `src/providers/` | OpenAI 兼容与 Anthropic 流式客户端 |
 | `src/server/index.js` | 本地 HTTP/SSE 服务、REST API、Origin/Content-Type 防护 |
