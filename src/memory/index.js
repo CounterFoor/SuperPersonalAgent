@@ -354,6 +354,24 @@ export class MemoryStore {
         finishedAt TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_agent_tasks_status ON agent_tasks(status, updatedAt);
+      CREATE TABLE IF NOT EXISTS usage_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        createdAt TEXT NOT NULL,
+        sessionId TEXT,
+        runId TEXT,
+        agent TEXT NOT NULL DEFAULT 'spa',
+        provider TEXT,
+        model TEXT,
+        inputTokens INTEGER NOT NULL DEFAULT 0,
+        outputTokens INTEGER NOT NULL DEFAULT 0,
+        totalTokens INTEGER NOT NULL DEFAULT 0,
+        costUsd REAL,
+        source TEXT,
+        metadata TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_usage_created ON usage_ledger(createdAt);
+      CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_ledger(sessionId);
+      CREATE INDEX IF NOT EXISTS idx_usage_agent ON usage_ledger(agent);
     `);
   }
 
@@ -1644,6 +1662,138 @@ export class MemoryStore {
     this._ensureOpen();
     const status = typeof patch.status === 'string' && patch.status.trim() ? patch.status.trim() : 'completed';
     return this.updateTask(id, { ...patch, status, finishedAt: patch.finishedAt ?? nowIso() });
+  }
+
+  // --- Audit / export ------------------------------------------------------
+
+  // --- Usage / cost ledger ---------------------------------------------------
+
+  _mapUsage(row) {
+    return {
+      id: row.id,
+      createdAt: row.createdAt,
+      sessionId: row.sessionId ?? null,
+      runId: row.runId ?? null,
+      agent: row.agent || 'spa',
+      provider: row.provider ?? null,
+      model: row.model ?? null,
+      inputTokens: Number(row.inputTokens) || 0,
+      outputTokens: Number(row.outputTokens) || 0,
+      totalTokens: Number(row.totalTokens) || 0,
+      costUsd: row.costUsd === null || row.costUsd === undefined ? null : Number(row.costUsd),
+      source: row.source ?? null,
+      metadata: parseJson(row.metadata, null),
+    };
+  }
+
+  /** Persist one token-usage record (main agent run or delegated worker). */
+  recordUsage(entry = {}) {
+    this._ensureOpen();
+    const int = (v) => Math.max(0, Math.round(Number(v) || 0));
+    const inputTokens = int(entry.inputTokens ?? entry.input ?? entry.promptTokens);
+    const outputTokens = int(entry.outputTokens ?? entry.output ?? entry.completionTokens);
+    const totalTokens = Math.max(int(entry.totalTokens ?? entry.total), inputTokens + outputTokens);
+    const costRaw = entry.costUsd ?? entry.cost ?? null;
+    const costUsd = costRaw === null || costRaw === undefined || !Number.isFinite(Number(costRaw))
+      ? null
+      : Math.max(0, Number(costRaw));
+    const createdAt = typeof entry.createdAt === 'string' && entry.createdAt ? entry.createdAt : nowIso();
+    const agent = typeof entry.agent === 'string' && entry.agent.trim() ? entry.agent.trim().slice(0, 80) : 'spa';
+    const provider = typeof entry.provider === 'string' && entry.provider ? entry.provider.slice(0, 120) : null;
+    const model = typeof entry.model === 'string' && entry.model ? entry.model.slice(0, 200) : null;
+    const sessionId = typeof entry.sessionId === 'string' && entry.sessionId ? entry.sessionId : null;
+    const runId = typeof entry.runId === 'string' && entry.runId ? entry.runId : null;
+    const source = typeof entry.source === 'string' && entry.source ? entry.source.slice(0, 80) : null;
+    const metadata = entry.metadata && typeof entry.metadata === 'object' ? safeJson(entry.metadata) : null;
+    const info = this.db.prepare(`INSERT INTO usage_ledger
+      (createdAt, sessionId, runId, agent, provider, model, inputTokens, outputTokens, totalTokens, costUsd, source, metadata)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(createdAt, sessionId, runId, agent, provider, model, inputTokens, outputTokens, totalTokens, costUsd, source, metadata);
+    const row = this.db.prepare('SELECT * FROM usage_ledger WHERE id = ?').get(Number(info.lastInsertRowid));
+    return this._mapUsage(row);
+  }
+
+  _usageWhere({ sessionId = null, agent = null, provider = null, since = null } = {}) {
+    const clauses = [];
+    const params = [];
+    if (sessionId) { clauses.push('sessionId = ?'); params.push(sessionId); }
+    if (agent) { clauses.push('agent = ?'); params.push(agent); }
+    if (provider) { clauses.push('provider = ?'); params.push(provider); }
+    if (since) {
+      const d = new Date(since);
+      if (!Number.isNaN(d.getTime())) {
+        clauses.push('createdAt >= ?');
+        params.push(d.toISOString());
+      }
+    }
+    return { where: clauses.length ? 'WHERE ' + clauses.join(' AND ') : '', params };
+  }
+
+  listUsage({ limit = 100, offset = 0, sessionId = null, agent = null, provider = null, since = null } = {}) {
+    this._ensureOpen();
+    const max = Math.max(0, toInt(limit, 100));
+    if (!max) return [];
+    const skip = Math.max(0, toInt(offset, 0));
+    const { where, params } = this._usageWhere({ sessionId, agent, provider, since });
+    const rows = this.db.prepare(`SELECT * FROM usage_ledger ${where} ORDER BY id DESC LIMIT ? OFFSET ?`)
+      .all(...params, max, skip);
+    return rows.map((row) => this._mapUsage(row));
+  }
+
+  usageSummary({ since = null, sessionId = null, agent = null, provider = null } = {}) {
+    this._ensureOpen();
+    const { where, params } = this._usageWhere({ sessionId, agent, provider, since });
+    const totals = this.db.prepare(`SELECT COUNT(*) AS entries,
+      COALESCE(SUM(inputTokens), 0) AS inputTokens,
+      COALESCE(SUM(outputTokens), 0) AS outputTokens,
+      COALESCE(SUM(totalTokens), 0) AS totalTokens,
+      COALESCE(SUM(costUsd), 0) AS costUsd,
+      COALESCE(SUM(CASE WHEN costUsd IS NOT NULL THEN 1 ELSE 0 END), 0) AS costEntries
+      FROM usage_ledger ${where}`).get(...params) || {};
+    const group = (column) => {
+      const rows = this.db.prepare(`SELECT ${column} AS k, COUNT(*) AS entries,
+        COALESCE(SUM(inputTokens), 0) AS inputTokens,
+        COALESCE(SUM(outputTokens), 0) AS outputTokens,
+        COALESCE(SUM(totalTokens), 0) AS totalTokens,
+        COALESCE(SUM(costUsd), 0) AS costUsd, MAX(costUsd IS NOT NULL) AS hasCost
+        FROM usage_ledger ${where} GROUP BY ${column} ORDER BY totalTokens DESC`).all(...params);
+      const out = {};
+      for (const row of rows) {
+        const key = row.k ?? 'unknown';
+        out[key] = {
+          entries: Number(row.entries) || 0,
+          inputTokens: Number(row.inputTokens) || 0,
+          outputTokens: Number(row.outputTokens) || 0,
+          totalTokens: Number(row.totalTokens) || 0,
+          costUsd: row.hasCost ? Number(row.costUsd) || 0 : null,
+        };
+      }
+      return out;
+    };
+    const dayRows = this.db.prepare(`SELECT substr(createdAt, 1, 10) AS day, COUNT(*) AS entries,
+      COALESCE(SUM(inputTokens), 0) AS inputTokens,
+      COALESCE(SUM(outputTokens), 0) AS outputTokens,
+      COALESCE(SUM(totalTokens), 0) AS totalTokens,
+      COALESCE(SUM(costUsd), 0) AS costUsd
+      FROM usage_ledger ${where} GROUP BY substr(createdAt, 1, 10) ORDER BY day DESC LIMIT 30`).all(...params);
+    return {
+      entries: Number(totals.entries) || 0,
+      inputTokens: Number(totals.inputTokens) || 0,
+      outputTokens: Number(totals.outputTokens) || 0,
+      totalTokens: Number(totals.totalTokens) || 0,
+      costUsd: Number(totals.costEntries) > 0 ? Number(totals.costUsd) || 0 : null,
+      byAgent: group('agent'),
+      byProvider: group('provider'),
+      byModel: group('model'),
+      byDay: dayRows.map((row) => ({
+        day: row.day,
+        entries: Number(row.entries) || 0,
+        inputTokens: Number(row.inputTokens) || 0,
+        outputTokens: Number(row.outputTokens) || 0,
+        totalTokens: Number(row.totalTokens) || 0,
+        costUsd: Number(row.costUsd) || 0,
+      })),
+    };
   }
 
   // --- Audit / export ------------------------------------------------------

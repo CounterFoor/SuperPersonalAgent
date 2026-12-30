@@ -6,6 +6,7 @@
  * Phase 1 ships the DSH (DeepSeek Harness) headless CLI adapter.
  */
 import { DshAdapter } from './dsh.js';
+import { LocalOpenAIAdapter } from './local.js';
 
 export const AGENT_ID_PATTERN = /^[a-z0-9_-]+$/;
 
@@ -57,6 +58,12 @@ export function createAgentRegistry({ config = {}, env = process.env } = {}) {
     ? config.agents.dsh
     : {};
   registry.register(new DshAdapter({ config: dshConfig, env }));
+  const localConfig = config && config.agents && typeof config.agents.local === 'object' && config.agents.local
+    ? config.agents.local
+    : {};
+  if (localConfig.enabled === true) {
+    registry.register(new LocalOpenAIAdapter({ config: localConfig, env }));
+  }
   return registry;
 }
 
@@ -91,4 +98,4 @@ export async function listAgents({ config = {}, env = process.env, registry = nu
   return agents;
 }
 
-export { DshAdapter };
+export { DshAdapter, LocalOpenAIAdapter };

@@ -577,7 +577,7 @@ test('delegated_run tool exposes agent/session_id and forwards options', async (
   assert.equal(calls.length, 1);
   assert.equal(calls[0].agent, 'dsh');
   assert.equal(calls[0].parentSessionId, 'parent-sess');
-  assert.deepEqual(calls[0].agentOptions, { sessionId: 'sess-9' });
+  assert.deepEqual(calls[0].agentOptions, { sessionId: 'sess-9', maxSteps: 3 });
   assert.deepEqual(calls[0].allowedTools, ['read_file']);
   assert.equal(calls[0].maxSteps, 3);
   assert.equal(calls[0].adapterRegistry, agentRegistry);

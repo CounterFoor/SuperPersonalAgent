@@ -19,6 +19,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { Watchdog } from './watchdog.js';
+import { normalizeBudget, startOfLocalDay, evaluateBudget, computeCostUsd } from './budget.js';
 
 const MUTATING_TOOLS = new Set([
   'fs_write', 'shell_exec', 'memory_remember', 'memory_forget', 'profile_set', 'clipboard_write', 'ingest_path',
@@ -441,6 +442,8 @@ export class Agent {
       }
     }
 
+    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    let ledgerCommitted = false;
     try {
     const textInput = typeof input === 'string' ? input.trim() : '';
     if (!textInput) throw new AgentError('输入不能为空', { code: 'EMPTY_INPUT' });
@@ -827,7 +830,17 @@ export class Agent {
     };
 
     // --- 4. Agentic loop --------------------------------------------------------------
-    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const budgetLimits = normalizeBudget(config);
+    let dayTokensBeforeRun = 0;
+    try {
+      if (typeof memory.usageSummary === 'function') {
+        const day = memory.usageSummary({ since: startOfLocalDay().toISOString() });
+        dayTokensBeforeRun = Math.max(0, Number(day?.totalTokens) || 0);
+      }
+    } catch {
+      dayTokensBeforeRun = 0;
+    }
+    let budgetWarned = false;
     let finalAnswer = null;
     let finishReason = null;
     let lastVerification = { verified: true, mode: 'disabled', reasons: [] };
@@ -934,6 +947,35 @@ export class Agent {
         usage.outputTokens += stepUsage.outputTokens;
         usage.totalTokens = usage.inputTokens + usage.outputTokens;
         emit({ type: 'usage', ...usage });
+        if (budgetLimits.maxTotalTokensPerRun > 0 || budgetLimits.maxTotalTokensPerDay > 0) {
+          const guard = evaluateBudget({
+            config,
+            runTokens: usage.totalTokens,
+            dayTokens: dayTokensBeforeRun + usage.totalTokens,
+          });
+          if (guard.exceeded) {
+            emit({
+              type: 'budget_exceeded',
+              message: guard.message,
+              runTokens: usage.totalTokens,
+              dayTokens: dayTokensBeforeRun + usage.totalTokens,
+            });
+            recordSkillOutcome(false);
+            finishTask('failed', { error: guard.message });
+            throw new AgentError(`Token 预算超限：${guard.message}`, { code: 'BUDGET_EXCEEDED' });
+          }
+          if (guard.warning && !budgetWarned) {
+            budgetWarned = true;
+            emit({
+              type: 'budget_warning',
+              message: guard.message || '本次运行已接近 token 预算上限',
+              runTokens: usage.totalTokens,
+              dayTokens: dayTokensBeforeRun + usage.totalTokens,
+              runPercent: Math.round(guard.runPercent * 10) / 10,
+              dayPercent: Math.round(guard.dayPercent * 10) / 10,
+            });
+          }
+        }
       }
 
       if (stepToolCalls.length === 0) {
@@ -1350,6 +1392,29 @@ export class Agent {
       if (watchdog) watchdog.stop();
       if (externalAbortListener && signal && typeof signal.removeEventListener === 'function') {
         signal.removeEventListener('abort', externalAbortListener);
+      }
+      try {
+        if (!ledgerCommitted
+          && (usage.inputTokens > 0 || usage.outputTokens > 0 || usage.totalTokens > 0)
+          && typeof memory.recordUsage === 'function') {
+          ledgerCommitted = true;
+          const providerName = provider.name || config.provider || null;
+          const model = provider.model || config.providers?.[config.provider]?.model || null;
+          memory.recordUsage({
+            sessionId: sessionId || null,
+            runId: runId || null,
+            agent: String(this.agentName || 'spa').toLowerCase(),
+            provider: providerName,
+            model,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            totalTokens: usage.totalTokens,
+            costUsd: computeCostUsd({ usage, provider: providerName, model, pricing: config.pricing }),
+            source: 'agent',
+          });
+        }
+      } catch {
+        /* usage ledger is best-effort */
       }
     }
   }

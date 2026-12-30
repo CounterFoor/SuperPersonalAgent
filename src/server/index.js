@@ -53,6 +53,7 @@ import {
   summarizeAudit,
 } from './audit.js';
 import { StatsTracker, buildStats, normalizeUsage } from './stats.js';
+import { buildUsageReport } from '../core/budget.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1367,6 +1368,9 @@ export async function startServer(opts = {}) {
         proactive: { ...(config.agent?.proactive || {}) },
         relations: { ...(config.memory?.relations || {}), allowed: [...(config.memory?.relations?.allowed || [])] },
         triggers: triggersConfig(config),
+        computer: { enabled: config.computer?.enabled === true },
+        browser: { enabled: config.browser?.enabled === true },
+        voice: { enabled: config.voice?.enabled !== false },
       },
     };
   }
@@ -1385,7 +1389,48 @@ export async function startServer(opts = {}) {
     }
 
     if (pathname === '/api/stats' && method === 'GET') {
-      return sendJson(res, 200, buildStats({ tracker: statsTracker, memory, version: VERSION }));
+      return sendJson(res, 200, {
+        ...buildStats({ tracker: statsTracker, memory, version: VERSION }),
+        usage: buildUsageReport({ memory, config, limit: 10 }),
+      });
+    }
+
+    if (pathname === '/api/usage' && method === 'GET') {
+      const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+      const sessionId = url.searchParams.get('sessionId') || null;
+      const agent = url.searchParams.get('agent') || null;
+      const provider = url.searchParams.get('provider') || null;
+      return sendJson(res, 200, buildUsageReport({ memory, config, sessionId, agent, provider, limit }));
+    }
+
+    if (pathname === '/api/usage/ledger' && method === 'GET') {
+      const limit = parseLimit(url.searchParams.get('limit'), 50, 200);
+      const offsetRaw = Number(url.searchParams.get('offset'));
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+      const sessionId = url.searchParams.get('sessionId') || null;
+      const agent = url.searchParams.get('agent') || null;
+      const provider = url.searchParams.get('provider') || null;
+      const since = url.searchParams.get('since') || null;
+      if (since && Number.isNaN(Date.parse(since))) {
+        throw new HttpError(400, 'since 必须是可解析的时间');
+      }
+      const entries = memory.listUsage({ limit, offset, sessionId, agent, provider, since });
+      const summary = memory.usageSummary({ sessionId, agent, provider, since });
+      return sendJson(res, 200, {
+        entries,
+        total: Number(summary.entries) || 0,
+        limit,
+        offset,
+      });
+    }
+
+    if (pathname === '/api/budget' && method === 'GET') {
+      const report = buildUsageReport({ memory, config, limit: 1 });
+      return sendJson(res, 200, {
+        budget: report.budget,
+        pricing: config.pricing && typeof config.pricing === 'object' ? config.pricing : {},
+        today: { ...report.summary, since: report.since },
+      });
     }
 
     // --- P2 feature config (GET / PUT) ------------------------------------------

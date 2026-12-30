@@ -6,6 +6,7 @@
  * settings (permissionMode / approvalPolicy) are never writable via tool args.
  */
 import { Agent } from '../core/agent.js';
+import { normalizeBudget, startOfLocalDay, evaluateBudget, computeCostUsd } from '../core/budget.js';
 
 export const DELEGATED_RUN_TOOL = 'delegated_run';
 
@@ -30,7 +31,7 @@ export function registerDelegatedRunTool({
 
   registry.register({
     name: DELEGATED_RUN_TOOL,
-    description: 'Delegate a self-contained subtask to a worker agent (built-in restricted Worker "spa" by default, or an external CLI adapter such as "dsh") and return its summarized result.',
+    description: 'Delegate a self-contained subtask to a worker agent (built-in restricted Worker "spa" by default, an OpenAI-compatible local model "local" when enabled, or an external CLI adapter such as "dsh") and return its summarized result.',
     parameters: {
       type: 'object',
       properties: {
@@ -43,7 +44,7 @@ export function registerDelegatedRunTool({
         max_steps: { type: 'integer', description: 'Optional maximum number of steps for the built-in SPA worker. Ignored by external agents.' },
         agent: {
           type: 'string',
-          description: 'Agent adapter id: "spa" (default, built-in restricted worker) or "dsh" (local DSH headless CLI, read-only sandbox).',
+          description: 'Agent adapter id: "spa" (default, built-in restricted worker), "local" (local OpenAI-compatible model worker when enabled) or "dsh" (local DSH headless CLI, read-only sandbox).',
         },
         session_id: {
           type: 'string',
@@ -83,6 +84,21 @@ export function registerDelegatedRunTool({
         const ids = typeof agentRegistry.ids === 'function' ? agentRegistry.ids() : [];
         throw new Error('未知的 agent 适配器 "' + rawAgent + '"（可用：' + ['spa', ...ids].join(', ') + '）');
       }
+      // Daily token budget guard shared by every delegated worker.
+      if (memory && typeof memory.usageSummary === 'function') {
+        const limits = normalizeBudget(config);
+        if (limits.maxTotalTokensPerDay > 0) {
+          try {
+            const today = memory.usageSummary({ since: startOfLocalDay().toISOString() });
+            const guard = evaluateBudget({ config, runTokens: 0, dayTokens: Number(today?.totalTokens) || 0 });
+            if (guard.exceeded) {
+              throw new Error(`Token 预算超限，已拒绝委派：${guard.message}`);
+            }
+          } catch (err) {
+            if (String(err?.message || '').includes('Token 预算超限')) throw err;
+          }
+        }
+      }
       let parentAgent = ctx.parentAgent || null;
       if (!parentAgent) {
         let provider = null;
@@ -107,6 +123,9 @@ export function registerDelegatedRunTool({
           logger: logger || undefined,
         });
       }
+      const agentOptions = {};
+      if (sessionId) agentOptions.sessionId = sessionId;
+      if (maxSteps) agentOptions.maxSteps = maxSteps;
       const result = await delegateTaskFn({
         parentAgent,
         parentSessionId: ctx.sessionId || null,
@@ -114,11 +133,35 @@ export function registerDelegatedRunTool({
         allowedTools,
         maxSteps,
         agent: rawAgent,
-        agentOptions: sessionId ? { sessionId } : null,
+        agentOptions: Object.keys(agentOptions).length ? agentOptions : null,
         adapterRegistry: agentRegistry,
         signal: ctx.signal,
         onEvent: () => {},
       });
+      // Built-in spa workers record their own Agent usage; external adapters are recorded here.
+      if (!isInternal && result?.usage && memory && typeof memory.recordUsage === 'function') {
+        try {
+          const usage = result.usage || {};
+          const provider = result.provider || rawAgent;
+          const model = result.model || null;
+          memory.recordUsage({
+            sessionId: ctx.sessionId || null,
+            runId: null,
+            agent: result.adapter || rawAgent,
+            provider,
+            model,
+            inputTokens: usage.inputTokens ?? usage.input ?? 0,
+            outputTokens: usage.outputTokens ?? usage.output ?? 0,
+            totalTokens: usage.totalTokens ?? 0,
+            costUsd: result.costUsd !== undefined && result.costUsd !== null
+              ? result.costUsd
+              : computeCostUsd({ usage, provider, model, pricing: config?.pricing }),
+            source: 'delegated_run',
+          });
+        } catch {
+          /* usage ledger is best-effort */
+        }
+      }
       return JSON.stringify(result ?? null);
     },
   });

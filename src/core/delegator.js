@@ -172,7 +172,14 @@ export async function delegateTask({
     const sessionId = agentOptions && typeof agentOptions.sessionId === 'string' && agentOptions.sessionId
       ? agentOptions.sessionId
       : null;
-    const run = await adapter.run({ input: text, cwd, sessionId, signal, onEvent: safeOnEvent });
+    const run = await adapter.run({
+      input: text,
+      cwd,
+      sessionId,
+      signal,
+      onEvent: safeOnEvent,
+      maxSteps: Number.isFinite(Number(agentOptions?.maxSteps)) ? Number(agentOptions.maxSteps) : undefined,
+    });
     return {
       adapter: agentId,
       workerSessionId: null,
@@ -189,6 +196,9 @@ export async function delegateTask({
       ...(run?.exitCode !== undefined ? { exitCode: run.exitCode } : {}),
       ...(run?.reason ? { reason: run.reason } : {}),
       ...(run?.error ? { error: run.error } : {}),
+      ...(run?.provider ? { provider: run.provider } : {}),
+      ...(run?.model ? { model: run.model } : {}),
+      ...(run?.costUsd !== undefined ? { costUsd: run.costUsd } : {}),
     };
   }
   const memory = parentAgent.memory;
