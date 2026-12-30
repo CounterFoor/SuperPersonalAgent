@@ -303,6 +303,7 @@ export function createVoiceService({
   }
 
   function status() {
+    const ttsBinary = cfg.tts.engine === 'say' && (!cfg.tts.binary || cfg.tts.binary === 'piper') ? 'say' : cfg.tts.binary;
     return {
       enabled: cfg.enabled,
       language: cfg.language,
@@ -314,9 +315,9 @@ export function createVoiceService({
       },
       tts: {
         engine: cfg.tts.engine,
-        binary: cfg.tts.binary,
-        modelConfigured: Boolean(cfg.tts.model),
-        binaryAvailable: isExecutableAvailable(cfg.tts.binary, env),
+        binary: ttsBinary,
+        modelConfigured: cfg.tts.engine === 'say' ? true : Boolean(cfg.tts.model),
+        binaryAvailable: isExecutableAvailable(ttsBinary, env),
       },
     };
   }
@@ -459,49 +460,50 @@ export function createVoiceService({
     if (trimmed.length > 20000) {
       throw makeError('BAD_REQUEST', 'text exceeds maximum length of 20000 characters');
     }
-    if (!cfg.tts.model) {
+    if (cfg.tts.engine !== 'piper' && cfg.tts.engine !== 'say') {
+      throw makeError('UNSUPPORTED_VOICE_ENGINE', `Unsupported TTS engine: ${cfg.tts.engine}`);
+    }
+    if (cfg.tts.engine === 'piper' && !cfg.tts.model) {
       throw makeError(
         'VOICE_MODEL_NOT_CONFIGURED',
         'voice.tts.model is not configured; set voice.tts.model to a piper voice model path',
       );
     }
-    if (!cfg.tts.binary) {
+    if (cfg.tts.engine === 'piper' && !cfg.tts.binary) {
       throw makeError('BAD_REQUEST', 'voice.tts.binary is not configured');
-    }
-    if (cfg.tts.engine !== 'piper') {
-      throw makeError('UNSUPPORTED_VOICE_ENGINE', `Unsupported TTS engine: ${cfg.tts.engine}`);
     }
 
     const baseTmpDir = tmpDir || os.tmpdir();
     const tempDir = await fsp.mkdtemp(path.join(baseTmpDir, 'spa-voice-'));
     try {
       const outPath = path.join(tempDir, 'output.wav');
-      const args = ['--model', cfg.tts.model, '--output_file', outPath];
-      if (cfg.tts.voice) {
-        args.push('--speaker', String(cfg.tts.voice));
-      }
+      const isSay = cfg.tts.engine === 'say';
+      const binary = isSay && (!cfg.tts.binary || cfg.tts.binary === 'piper') ? 'say' : cfg.tts.binary;
+      const args = isSay
+        ? ['-o', outPath, '--file-format=WAVE', '--data-format=LEI16@22050', ...(cfg.tts.voice ? ['-v', String(cfg.tts.voice)] : [])]
+        : ['--model', cfg.tts.model, '--output_file', outPath, ...(cfg.tts.voice ? ['--speaker', String(cfg.tts.voice)] : [])];
       let result;
       try {
-        result = await runCommand(cfg.tts.binary, args, {
+        result = await runCommand(binary, args, {
           input: trimmed,
           timeoutMs: cfg.tts.timeoutMs,
         });
       } catch (err) {
         throw makeError(
           'VOICE_SYNTHESIZE_FAILED',
-          `piper failed: ${String(err.message || err).slice(0, 500)}`,
+          `${isSay ? 'say' : 'piper'} failed: ${String(err.message || err).slice(0, 500)}`,
         );
       }
       if (isSpawnErrorResult(result)) {
         throw makeError(
           'VOICE_SYNTHESIZE_FAILED',
-          `piper failed: ${stderrSnippet(result.stderr) || 'spawn error'}`,
+          `${isSay ? 'say' : 'piper'} failed: ${stderrSnippet(result.stderr) || 'spawn error'}`,
         );
       }
       if (result.code !== 0) {
         throw makeError(
           'VOICE_SYNTHESIZE_FAILED',
-          `piper failed with exit code ${result.code}: ${stderrSnippet(result.stderr)}`,
+          `${isSay ? 'say' : 'piper'} failed with exit code ${result.code}: ${stderrSnippet(result.stderr)}`,
         );
       }
       let audio;
@@ -510,16 +512,16 @@ export function createVoiceService({
       } catch {
         throw makeError(
           'VOICE_SYNTHESIZE_FAILED',
-          `piper did not produce output file ${outPath}; stdout: ${stderrSnippet(result.stdout)} stderr: ${stderrSnippet(result.stderr)}`,
+          `${isSay ? 'say' : 'piper'} did not produce output file ${outPath}; stdout: ${stderrSnippet(result.stdout)} stderr: ${stderrSnippet(result.stderr)}`,
         );
       }
       if (!audio || audio.length === 0) {
         throw makeError(
           'VOICE_SYNTHESIZE_FAILED',
-          `piper produced empty output file ${outPath}; stderr: ${stderrSnippet(result.stderr)}`,
+          `${isSay ? 'say' : 'piper'} produced empty output file ${outPath}; stderr: ${stderrSnippet(result.stderr)}`,
         );
       }
-      return { audio, mimeType: 'audio/wav', provider: 'piper', bytes: audio.length };
+      return { audio, mimeType: 'audio/wav', provider: isSay ? 'say' : 'piper', bytes: audio.length };
     } finally {
       try {
         await fsp.rm(tempDir, { recursive: true, force: true });

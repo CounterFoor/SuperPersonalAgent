@@ -210,6 +210,45 @@ test('synthesize uses piper args, input, and cleans temp dir', async (t) => {
   assert.equal(existsSync(seen.args[seen.args.indexOf('--output_file') + 1]), false);
 });
 
+test('synthesize supports the macOS say engine with WAV output', async (t) => {
+  const dir = await makeTmpDir(t);
+  let seen = null;
+  const runner = async ({ bin, args, input }) => {
+    seen = { bin, args, input };
+    const out = args[args.indexOf('-o') + 1];
+    await writeFile(out, Buffer.from('RIFF-wav'));
+    return { stdout: '', stderr: '', code: 0 };
+  };
+  const service = createVoiceService({
+    config: { voice: { tts: { engine: 'say', binary: 'say', voice: 'Tingting', model: '' } } },
+    tmpDir: dir,
+    runner,
+  });
+  const result = await service.synthesize({ text: '你好' });
+  assert.equal(result.provider, 'say');
+  assert.equal(result.mimeType, 'audio/wav');
+  assert.equal(seen.bin, 'say');
+  assert.equal(seen.input, '你好');
+  assert.ok(seen.args.includes('--file-format=WAVE'));
+  assert.equal(seen.args[seen.args.indexOf('-v') + 1], 'Tingting');
+  const status = service.status();
+  assert.equal(status.tts.engine, 'say');
+  assert.equal(status.tts.modelConfigured, true);
+});
+
+test('real macOS say synthesis produces playable WAV audio', { skip: !existsSync('/usr/bin/say') }, async (t) => {
+  const dir = await makeTmpDir(t);
+  const service = createVoiceService({
+    config: { voice: { tts: { engine: 'say', binary: '/usr/bin/say', model: '' } } },
+    tmpDir: dir,
+  });
+  const result = await service.synthesize({ text: '你好，这是语音合成测试。' });
+  assert.equal(result.provider, 'say');
+  assert.equal(result.mimeType, 'audio/wav');
+  assert.ok(result.bytes > 1000);
+  assert.equal(result.audio.subarray(0, 4).toString(), 'RIFF');
+});
+
 test('synthesize errors: missing model, bad text, piper failure', async (t) => {
   const dir = await makeTmpDir(t);
   const noModel = createVoiceService({

@@ -280,6 +280,11 @@ case "focus-app":
     printJSON(okJSON("\"app\":\(appJSON(name: app.localizedName, bundleId: app.bundleIdentifier, pid: app.processIdentifier))"))
     exit(0)
 
+case "active-app":
+    guard let app = NSWorkspace.shared.frontmostApplication else { fail("no frontmost application", code: "not_found") }
+    printJSON(okJSON("\"app\":\(appJSON(name: app.localizedName, bundleId: app.bundleIdentifier, pid: app.processIdentifier))"))
+    exit(0)
+
 case "move":
     guard args.count >= 4, let x = parseDouble(args[2]), let y = parseDouble(args[3]) else { usageFail("move <x> <y>") }
     requireAccessibility()

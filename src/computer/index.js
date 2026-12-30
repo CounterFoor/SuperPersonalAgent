@@ -46,6 +46,48 @@ function asObject(arg) {
   return {};
 }
 
+function appPolicyMatcher(pattern) {
+  const source = String(pattern || '').trim();
+  if (!source) return null;
+  const regex = new RegExp('^' + source.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$', 'i');
+  return (value) => regex.test(String(value || '').trim());
+}
+
+function assertAppAllowed(config, inputQuery, resultApp) {
+  const policy = asObject(asObject(config).computer);
+  const candidates = [inputQuery, resultApp?.name, resultApp?.bundleId].filter(Boolean).map(String);
+  const matches = (patterns) => (Array.isArray(patterns) ? patterns : [])
+    .map(appPolicyMatcher).filter(Boolean).some((test) => candidates.some(test));
+  if (matches(policy.blockedApps)) {
+    throw new DesktopDriverError(`app is blocked by policy: ${inputQuery}`, { code: 'app_blocked' });
+  }
+  const allowed = Array.isArray(policy.allowedApps) ? policy.allowedApps.filter((x) => String(x || '').trim()) : [];
+  if (allowed.length > 0 && !matches(allowed)) {
+    throw new DesktopDriverError(`app is not in computer.allowedApps: ${inputQuery}`, { code: 'app_not_allowed' });
+  }
+}
+
+function safeWorkspacePath(input, workspace) {
+  if (!workspace || typeof workspace !== 'string') return input;
+  let base;
+  try { base = fs.realpathSync(workspace); } catch { base = path.resolve(workspace); }
+  const target = path.resolve(base, input);
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    throw new Error('screenshot path must stay inside the workspace');
+  }
+  let existing = target;
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  const realExisting = fs.realpathSync(existing);
+  if (realExisting !== base && !realExisting.startsWith(base + path.sep)) {
+    throw new Error('screenshot path must stay inside the workspace');
+  }
+  return target;
+}
+
 function lastNonEmptyLine(text) {
   if (typeof text !== 'string') return '';
   const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
@@ -326,10 +368,16 @@ export function createDesktopDriver({
       return invoke(['list-apps']);
     },
 
+    async activeApp() {
+      return invoke(['active-app']);
+    },
+
     async focusApp(arg) {
       const app = typeof arg === 'string' ? arg : asObject(arg).app;
       assertNonEmptyString(app, 'app');
-      return invoke(['focus-app', app]);
+      const result = await invoke(['focus-app', app]);
+      assertAppAllowed(config, app, result?.app);
+      return result;
     },
 
     async move(opts = {}) {
@@ -445,7 +493,19 @@ export function createDesktopTools({ driver, config = {} } = {}) {
         required: [],
         additionalProperties: false,
       },
-      handler: async (args = {}) => requireDriver().screenshot({ path: args?.path ?? null }),
+      handler: async (args = {}, ctx = {}) => {
+        let target = args?.path ?? null;
+        if (ctx?.workspace) {
+          if (target) {
+            target = safeWorkspacePath(target, ctx.workspace);
+          } else {
+            const dir = path.join(ctx.workspace, 'screenshots');
+            fs.mkdirSync(dir, { recursive: true });
+            target = path.join(dir, `desktop-${Date.now()}.png`);
+          }
+        }
+        return requireDriver().screenshot({ path: target });
+      },
     },
     {
       name: 'desktop_list_apps',
@@ -459,6 +519,19 @@ export function createDesktopTools({ driver, config = {} } = {}) {
         additionalProperties: false,
       },
       handler: async () => requireDriver().listApps(),
+    },
+    {
+      name: 'desktop_active_app',
+      description: 'Return the currently frontmost (active) macOS application name, bundleId and pid. Read-only.',
+      risk: 'read',
+      parallelSafe: true,
+      parameters: {
+        type: 'object',
+        properties: {},
+        required: [],
+        additionalProperties: false,
+      },
+      handler: async () => requireDriver().activeApp(),
     },
     {
       name: 'desktop_focus_app',

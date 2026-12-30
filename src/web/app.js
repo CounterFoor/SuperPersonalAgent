@@ -1168,6 +1168,7 @@ function handleEvent(ev) {
       if (ev.runId) state.runId = ev.runId;
       adoptSession(ev.sessionId);
       state.run = newRun();
+      try { voiceUi?.onAssistantStart?.(); } catch { /* voice must never break chat */ }
       const provider = ev.provider?.model || ev.provider?.name || state.srv?.provider?.model;
       setStreamingUi(true, provider ? `生成中 · ${provider}` : '生成中');
       break;
@@ -1190,6 +1191,7 @@ function handleEvent(ev) {
       if (!ev.delta) break;
       state.run.text += String(ev.delta);
       queueTextRender();
+      try { voiceUi?.onAssistantDelta?.(state.run.text); } catch { /* voice must never break chat */ }
       break;
     }
     case 'reasoning_delta': {

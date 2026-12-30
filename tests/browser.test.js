@@ -57,9 +57,17 @@ class FakeConnection {
       this.emit('Page.loadEventFired', {}, 's1');
       return {};
     }
+    if (method === 'Page.getNavigationHistory') {
+      return { currentIndex: 1, entries: [{ id: 1, url: 'a' }, { id: 2, url: 'b' }] };
+    }
     if (method === 'Runtime.evaluate') {
       const expr = params.expression || '';
       if (expr === 'document.readyState') return { result: { value: 'complete' } };
+      if (expr.includes('return hay.toLowerCase().includes')) return { result: { value: true } };
+      if (expr.includes('return r.width > 0 && r.height > 0 && cs.visibility')) return { result: { value: true } };
+      if (expr.includes("if (direction === 'top')")) return { result: { value: { x: 0, y: 600 } } };
+      if (expr.includes('Input.dispatchMouseEvent') === false && expr.includes('hover')) return { result: { value: null } };
+      if (expr.includes('const options = Array.from(el.options)')) return { result: { value: { value: 'blue', label: 'Blue', index: 1 } } };
       if (expr.includes('maxText')) return { result: { value: { url: 'data:text/html,hi', title: 'Hi', text: 'hello', elements: [{ ref: 1, tag: 'button', text: 'Go', selector: '#go' }] } } };
       if (expr.includes('location.href')) return { result: { value: { url: 'data:text/html,hi', title: 'Hi' } } };
       if (expr.includes('scrollIntoView')) return { result: { value: { tag: 'button', text: 'Go', selector: '#go' } } };
@@ -164,6 +172,16 @@ test('BrowserSession launch with fake spawn/connection and page methods', async 
   assert.equal(typed.typed, 5);
   const pressed = await session.press('Enter');
   assert.deepEqual(pressed, { ok: true, key: 'Enter' });
+  const waited = await session.waitFor({ text: 'hello' });
+  assert.equal(waited.ok, true);
+  const scrolled = await session.scroll({ direction: 'down', amount: 300 });
+  assert.equal(scrolled.ok, true);
+  assert.equal(scrolled.y, 600);
+  const selected = await session.select({ selector: '#color', label: 'Blue' });
+  assert.equal(selected.value, 'blue');
+  const wentBack = await session.history('back');
+  assert.equal(wentBack.ok, true);
+  assert.ok(fakeConn.calls.some((c) => c.method === 'Page.navigateToHistoryEntry' && c.params.entryId === 1));
   const shot = await session.screenshot();
   assert.equal(shot.ok, true);
   assert.ok(fs.existsSync(shot.path));
@@ -187,13 +205,19 @@ test('createBrowserTools shape and handlers with fake manager', async () => {
     click: async (args) => { calls.push(['click', args]); return { ok: true }; },
     type: async (args) => { calls.push(['type', args]); return { ok: true }; },
     press: async (key) => { calls.push(['press', key]); return { ok: true }; },
+    waitFor: async (args) => { calls.push(['waitFor', args]); return { ok: true }; },
+    scroll: async (args) => { calls.push(['scroll', args]); return { ok: true }; },
+    hover: async (args) => { calls.push(['hover', args]); return { ok: true }; },
+    select: async (args) => { calls.push(['select', args]); return { ok: true }; },
+    history: async (action) => { calls.push(['history', action]); return { ok: true }; },
     screenshot: async (args) => { calls.push(['screenshot', args]); return { ok: true }; },
   };
   const manager = { getSession: async () => fakeSession, close: async () => { calls.push(['close']); } };
   const tools = createBrowserTools({ manager });
   assert.deepEqual(tools.map((t) => t.name), [
     'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_type',
-    'browser_press', 'browser_screenshot', 'browser_close',
+    'browser_press', 'browser_wait', 'browser_scroll', 'browser_hover',
+    'browser_select', 'browser_history', 'browser_screenshot', 'browser_close',
   ]);
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   assert.equal(byName.browser_navigate.risk, 'network');
@@ -201,6 +225,11 @@ test('createBrowserTools shape and handlers with fake manager', async () => {
   assert.equal(byName.browser_click.risk, 'write');
   assert.equal(byName.browser_type.risk, 'write');
   assert.equal(byName.browser_press.risk, 'write');
+  assert.equal(byName.browser_wait.risk, 'read');
+  assert.equal(byName.browser_scroll.risk, 'write');
+  assert.equal(byName.browser_hover.risk, 'write');
+  assert.equal(byName.browser_select.risk, 'write');
+  assert.equal(byName.browser_history.risk, 'network');
   assert.equal(byName.browser_screenshot.risk, 'privacy');
   assert.deepEqual(await byName.browser_navigate.handler({ url: 'data:,' }), { ok: true, url: 'data:,', title: 'T' });
   assert.deepEqual(await byName.browser_snapshot.handler({}), { ok: 'snap' });
@@ -208,7 +237,20 @@ test('createBrowserTools shape and handlers with fake manager', async () => {
   await byName.browser_click.handler({ selector: '#x' });
   await byName.browser_type.handler({ text: 'hi', selector: '#i' });
   await byName.browser_press.handler({ key: 'Enter' });
+  await byName.browser_wait.handler({ text: 'hello' });
+  await byName.browser_scroll.handler({ direction: 'bottom' });
+  await byName.browser_hover.handler({ selector: '#go' });
+  await byName.browser_select.handler({ selector: '#color', value: 'blue' });
+  await byName.browser_history.handler({ action: 'reload' });
+  await assert.rejects(byName.browser_hover.handler({}), /requires selector/);
   await byName.browser_screenshot.handler({});
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'spa-shot-ws-'));
+  await assert.rejects(
+    byName.browser_screenshot.handler({ path: path.join(os.tmpdir(), 'outside.png') }, { workspace }),
+    /inside the workspace/,
+  );
+  await byName.browser_screenshot.handler({ path: 'shots/ok.png' }, { workspace });
+  fs.rmSync(workspace, { recursive: true, force: true });
   assert.deepEqual(await byName.browser_close.handler({}), { ok: true, closed: true });
 });
 
@@ -220,8 +262,8 @@ test('registerBrowserTools disabled and enabled', () => {
   const manager = { getSession: async () => ({}), close: async () => {} };
   const result = registerBrowserTools({ registry, config: { browser: { enabled: true } }, manager });
   assert.equal(result.enabled, true);
-  assert.equal(result.registered.length, 7);
-  assert.equal(registered.length, 7);
+  assert.equal(result.registered.length, 12);
+  assert.equal(registered.length, 12);
 });
 
 test('createBrowserManager reuses session via sessionFactory', async () => {

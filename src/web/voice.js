@@ -44,6 +44,17 @@ export function prepareSpeechText(rawText) {
     .slice(0, MAX_SPEECH_CHARS);
 }
 
+/** Like prepareSpeechText, but hides an unterminated ``` code fence while a reply is still streaming. */
+export function prepareStreamingSpeechText(rawText) {
+  let text = String(rawText ?? '');
+  const fences = (text.match(/```/g) || []).length;
+  if (fences % 2 === 1) {
+    const idx = text.lastIndexOf('```');
+    if (idx >= 0) text = text.slice(0, idx);
+  }
+  return prepareSpeechText(text);
+}
+
 function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -83,6 +94,10 @@ export function createVoiceUi({ sendMessage, toast, onSendStart } = {}) {
   let speakingUrl = null;
   let speakSeq = 0;
   let autoSpeak = true;
+  let streamSpokenChars = 0;
+  let streamText = '';
+  const speechQueue = [];
+  let queueRunning = false;
 
   try {
     const stored = localStorage.getItem(STORAGE_KEY);
@@ -136,6 +151,7 @@ export function createVoiceUi({ sendMessage, toast, onSendStart } = {}) {
 
   function stopSpeaking() {
     speakSeq++;
+    speechQueue.length = 0;
     if (speakingAudio) {
       try { speakingAudio.pause(); } catch { /* ignore */ }
       speakingAudio = null;
@@ -258,14 +274,18 @@ export function createVoiceUi({ sendMessage, toast, onSendStart } = {}) {
     }, MAX_RECORDING_MS);
   }
 
-  async function speakText(rawText) {
-    if (!autoSpeak) return;
-    if (!statusLoaded) await refreshStatus();
-    if (!status.tts.available) return;
+  async function speakImmediate(rawText) {
     const text = prepareSpeechText(rawText);
     if (!text) return;
     stopSpeaking();
     const seq = speakSeq;
+    await speakChunk(text, seq);
+  }
+
+  async function speakChunk(text, seq) {
+    if (!autoSpeak) return;
+    if (!statusLoaded) await refreshStatus();
+    if (!status.tts.available) return;
     try {
       const res = await fetch('/api/voice/speak', {
         method: 'POST',
@@ -280,21 +300,42 @@ export function createVoiceUi({ sendMessage, toast, onSendStart } = {}) {
       const audio = new Audio(url);
       speakingUrl = url;
       speakingAudio = audio;
-      const release = () => {
-        if (speakingAudio === audio) speakingAudio = null;
-        if (speakingUrl === url) {
-          URL.revokeObjectURL(url);
-          speakingUrl = null;
-        }
-      };
-      audio.addEventListener('ended', release, { once: true });
-      audio.addEventListener('error', () => {
-        release();
-        toast('语音播放失败', 'error');
-      }, { once: true });
-      await audio.play();
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = (failed = false) => {
+          if (done) return;
+          done = true;
+          if (speakingAudio === audio) speakingAudio = null;
+          if (speakingUrl === url) {
+            URL.revokeObjectURL(url);
+            speakingUrl = null;
+          }
+          if (failed && seq === speakSeq) toast('语音播放失败', 'error');
+          resolve();
+        };
+        audio.addEventListener('ended', () => finish(false), { once: true });
+        audio.addEventListener('error', () => finish(true), { once: true });
+        audio.addEventListener('pause', () => finish(false), { once: true });
+        if (seq !== speakSeq) { finish(false); return; }
+        audio.play().catch(() => finish(true));
+      });
     } catch (err) {
       if (seq === speakSeq) toast(`语音朗读失败：${err?.message || err}`, 'error');
+    }
+  }
+
+  async function pumpSpeechQueue() {
+    if (queueRunning) return;
+    queueRunning = true;
+    const seq = speakSeq;
+    try {
+      while (speechQueue.length && seq === speakSeq) {
+        const next = speechQueue.shift();
+        await speakChunk(next, seq);
+      }
+    } finally {
+      queueRunning = false;
+      if (speechQueue.length && seq === speakSeq) void pumpSpeechQueue();
     }
   }
 
@@ -335,7 +376,65 @@ export function createVoiceUi({ sendMessage, toast, onSendStart } = {}) {
     refreshStatus,
     stopSpeaking,
     stopRecording,
-    onAssistantDone(text) { void speakText(text); },
+    onAssistantStart() {
+      streamSpokenChars = 0;
+      streamText = '';
+      speechQueue.length = 0;
+    },
+    onAssistantDelta(rawText) {
+      if (!autoSpeak || !rawText) return;
+      streamText = String(rawText);
+      const cleaned = prepareStreamingSpeechText(streamText);
+      if (streamSpokenChars >= cleaned.length) return;
+      const pending = cleaned.slice(streamSpokenChars);
+      const boundary = Math.max(
+        pending.lastIndexOf('。'), pending.lastIndexOf('！'), pending.lastIndexOf('？'),
+        pending.lastIndexOf('!'), pending.lastIndexOf('?'), pending.lastIndexOf('\n'),
+      );
+      let take = '';
+      if (boundary >= 0 && boundary + 1 >= 12) take = pending.slice(0, boundary + 1);
+      else if (pending.length >= 160) take = pending.slice(0, 160);
+      if (!take) return;
+      streamSpokenChars += take.length;
+      const speech = take.trim();
+      if (speech) {
+        speechQueue.push(speech);
+        void pumpSpeechQueue();
+      }
+    },
+    async onAssistantDone(text) {
+      if (!autoSpeak) {
+        streamSpokenChars = 0;
+        streamText = '';
+        return;
+      }
+      const cleaned = prepareSpeechText(text || streamText);
+      const rest = cleaned.slice(streamSpokenChars).trim();
+      streamSpokenChars = 0;
+      streamText = '';
+      if (rest) {
+        speechQueue.push(rest);
+        await pumpSpeechQueue();
+      }
+    },
+    async speakText(text) {
+      if (!autoSpeak) return;
+      if (!text || !String(text).trim()) return;
+      const full = String(text);
+      // If streaming already spoke part of this reply, only speak the remainder.
+      const cleaned = prepareSpeechText(full);
+      if (streamSpokenChars > 0 && streamSpokenChars <= cleaned.length) {
+        const rest = cleaned.slice(streamSpokenChars).trim();
+        streamSpokenChars = 0;
+        streamText = '';
+        if (rest) {
+          speechQueue.push(rest);
+          await pumpSpeechQueue();
+        }
+        return;
+      }
+      await speakImmediate(full);
+    },
     getStatus() { return status; },
   };
 }

@@ -1,4 +1,32 @@
 import { BrowserSession, findChromeExecutable } from './cdp.js';
+import fs from 'node:fs';
+import path from 'node:path';
+
+function safeWorkspacePath(input, workspace) {
+  if (!workspace || typeof workspace !== 'string') return input;
+  let base;
+  try { base = fs.realpathSync(workspace); } catch { base = path.resolve(workspace); }
+  const target = path.resolve(base, input);
+  if (target !== base && !target.startsWith(base + path.sep)) {
+    throw new Error('screenshot path must stay inside the workspace');
+  }
+  let existing = target;
+  while (!fs.existsSync(existing)) {
+    const parent = path.dirname(existing);
+    if (parent === existing) break;
+    existing = parent;
+  }
+  try {
+    const realExisting = fs.realpathSync(existing);
+    if (realExisting !== base && !realExisting.startsWith(base + path.sep)) {
+      throw new Error('screenshot path must stay inside the workspace');
+    }
+  } catch (err) {
+    if (err?.code === 'ENOENT') return target;
+    throw err;
+  }
+  return target;
+}
 
 export function createBrowserManager({
   config = {},
@@ -179,6 +207,105 @@ export function createBrowserTools({ manager } = {}) {
       },
     },
     {
+      name: 'browser_wait',
+      description: 'Wait until a CSS selector appears/becomes visible or page text appears (polls every 100ms up to timeoutMs).',
+      risk: 'read',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector to wait for.' },
+          text: { type: 'string', description: 'Visible text substring to wait for (case-insensitive).' },
+          timeoutMs: { type: 'integer', minimum: 100, maximum: 60000, description: 'Maximum wait in milliseconds (default 5000).' },
+        },
+        required: [],
+      },
+      async handler(args) {
+        const session = await manager.getSession();
+        return session.waitFor(args);
+      },
+    },
+    {
+      name: 'browser_scroll',
+      description: 'Scroll the page up/down/left/right/top/bottom by pixels, or scroll an element (selector/ref) into view.',
+      risk: 'write',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          direction: { type: 'string', enum: ['up', 'down', 'left', 'right', 'top', 'bottom'], description: 'Scroll direction (default down).' },
+          amount: { type: 'integer', minimum: 1, maximum: 50000, description: 'Pixels to scroll (default 600).' },
+          selector: { type: 'string', description: 'CSS selector of an element to scroll into view.' },
+          ref: { type: 'integer', minimum: 1, description: 'Snapshot ref of an element to scroll into view.' },
+        },
+        required: [],
+      },
+      async handler(args) {
+        const session = await manager.getSession();
+        return session.scroll(args);
+      },
+    },
+    {
+      name: 'browser_hover',
+      description: 'Move the mouse over an element matched by selector, visible text, or snapshot ref.',
+      risk: 'write',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector for the element.' },
+          text: { type: 'string', description: 'Visible text to match (case-insensitive).' },
+          ref: { type: 'integer', minimum: 1, description: 'Ref from the latest browser_snapshot.' },
+        },
+        required: [],
+      },
+      async handler(args) {
+        if (!args.selector && !args.text && (args.ref === undefined || args.ref === null)) {
+          throw new Error('browser_hover requires selector, text, or ref');
+        }
+        const session = await manager.getSession();
+        return session.hover(args);
+      },
+    },
+    {
+      name: 'browser_select',
+      description: 'Select an option in a <select> element by value, visible label, or index.',
+      risk: 'write',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          selector: { type: 'string', description: 'CSS selector for the select element.' },
+          ref: { type: 'integer', minimum: 1, description: 'Snapshot ref of the select element.' },
+          value: { type: 'string', description: 'Option value to select.' },
+          label: { type: 'string', description: 'Option visible text (substring, case-insensitive).' },
+          index: { type: 'integer', minimum: 0, description: 'Option index to select.' },
+        },
+        required: [],
+      },
+      async handler(args) {
+        const session = await manager.getSession();
+        return session.select(args);
+      },
+    },
+    {
+      name: 'browser_history',
+      description: 'Go back, go forward, or reload the current page in the browser session.',
+      risk: 'network',
+      parallelSafe: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['back', 'forward', 'reload'], description: 'History action (default back).' },
+        },
+        required: [],
+      },
+      async handler(args) {
+        const session = await manager.getSession();
+        return session.history(args.action || 'back');
+      },
+    },
+    {
       name: 'browser_screenshot',
       description: 'Capture a PNG screenshot of the current page. Writes to path if given, otherwise a temp file. May capture page content.',
       risk: 'privacy',
@@ -190,9 +317,10 @@ export function createBrowserTools({ manager } = {}) {
         },
         required: [],
       },
-      async handler(args) {
+      async handler(args, ctx = {}) {
         const session = await manager.getSession();
-        return session.screenshot(args);
+        const output = args.path ? { ...args, path: safeWorkspacePath(args.path, ctx.workspace) } : args;
+        return session.screenshot(output);
       },
     },
     {

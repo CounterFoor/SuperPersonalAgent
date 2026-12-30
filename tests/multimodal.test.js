@@ -169,7 +169,10 @@ test('opt-in desktop and browser tools register with injected drivers and appear
     'browser_navigate', 'browser_snapshot', 'browser_click', 'browser_type',
     'browser_press', 'browser_screenshot', 'browser_close',
   ]) assert.ok(names.includes(expected), expected);
-  assert.equal(names.filter((n) => n.startsWith('desktop_')).length, 12);
+  assert.equal(names.filter((n) => n.startsWith('desktop_')).length, 13);
+  assert.ok(names.includes('desktop_active_app'));
+  assert.ok(names.includes('browser_wait'));
+  assert.ok(names.includes('browser_history'));
   const screenshot = tools.tools.find((x) => x.name === 'desktop_screenshot');
   assert.equal(screenshot.risk, 'privacy');
   const navigate = tools.tools.find((x) => x.name === 'browser_navigate');

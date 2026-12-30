@@ -728,6 +728,173 @@ export class BrowserSession {
     return { ok: true, key };
   }
 
+  async waitFor({ selector, text, timeoutMs = 5000 } = {}) {
+    const hasSelector = typeof selector === 'string' && selector.trim();
+    const hasText = typeof text === 'string' && text.trim();
+    if (!hasSelector && !hasText) throw makeError('wait requires selector or text');
+    const limit = Math.min(60000, Math.max(100, Number.isFinite(Number(timeoutMs)) ? Math.round(Number(timeoutMs)) : 5000));
+    const started = Date.now();
+    const expression = hasSelector
+      ? `(() => {
+          const el = document.querySelector(${JSON.stringify(selector.trim())});
+          if (!el) return false;
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none';
+        })()`
+      : `(() => {
+          const hay = document.body ? (document.body.innerText || '') : '';
+          return hay.toLowerCase().includes(${JSON.stringify(text.trim().toLowerCase())});
+        })()`;
+    while (Date.now() - started <= limit) {
+      try {
+        const found = await this.evaluate(expression);
+        if (found) {
+          return {
+            ok: true,
+            found: true,
+            waitedMs: Date.now() - started,
+            ...(hasSelector ? { selector: selector.trim() } : { text: text.trim() }),
+          };
+        }
+      } catch {
+        /* page may be navigating; retry until timeout */
+      }
+      await delay(100);
+    }
+    throw makeError(`wait timed out after ${limit}ms`);
+  }
+
+  async scroll({ direction = 'down', amount = 600, selector, ref } = {}) {
+    const dir = String(direction || 'down').toLowerCase();
+    if (!['up', 'down', 'left', 'right', 'top', 'bottom'].includes(dir)) {
+      throw makeError(`scroll direction must be one of up, down, left, right, top, bottom`);
+    }
+    const amountNum = Math.min(50000, Math.max(1, Number.isFinite(Number(amount)) ? Math.round(Number(amount)) : 600));
+    let effectiveSelector = selector || null;
+    if (ref !== undefined && ref !== null) effectiveSelector = this._resolveRef(ref);
+    const expression = `(() => {
+      const selector = ${JSON.stringify(effectiveSelector)};
+      const direction = ${JSON.stringify(dir)};
+      const amount = ${amountNum};
+      if (selector) {
+        const el = document.querySelector(selector);
+        if (!el) return { error: 'not found' };
+        el.scrollIntoView({ block: 'center', inline: 'center' });
+        return { x: window.scrollX, y: window.scrollY, element: true };
+      }
+      if (direction === 'top') window.scrollTo(0, 0);
+      else if (direction === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight);
+      else if (direction === 'up') window.scrollBy(0, -amount);
+      else if (direction === 'down') window.scrollBy(0, amount);
+      else if (direction === 'left') window.scrollBy(-amount, 0);
+      else window.scrollBy(amount, 0);
+      return { x: window.scrollX, y: window.scrollY };
+    })()`;
+    const result = await this.evaluate(expression);
+    if (result?.error) throw makeError(result.error);
+    return { ok: true, direction: dir, x: Number(result?.x) || 0, y: Number(result?.y) || 0, ...(effectiveSelector ? { selector: effectiveSelector } : {}) };
+  }
+
+  async hover({ selector, text, ref } = {}) {
+    if (!selector && !text && (ref === undefined || ref === null)) {
+      throw makeError('hover requires selector, text, or ref');
+    }
+    let effectiveSelector = selector || null;
+    if (ref !== undefined && ref !== null) effectiveSelector = this._resolveRef(ref);
+    const expression = `(() => {
+      const selector = ${JSON.stringify(effectiveSelector)};
+      const text = ${JSON.stringify(text || null)};
+      let el = null;
+      if (selector) el = document.querySelector(selector);
+      else if (text) {
+        const needle = text.toLowerCase();
+        const nodes = document.querySelectorAll('a[href], button, input, textarea, select, [role="button"], [role="link"], [contenteditable="true"], [onclick]');
+        for (const n of nodes) {
+          const hay = ((n.innerText || n.textContent || '') + ' ' + (n.getAttribute('aria-label') || '') + ' ' + (n.getAttribute('placeholder') || '')).toLowerCase();
+          if (hay.includes(needle)) { el = n; break; }
+        }
+      }
+      if (!el) return null;
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = el.getBoundingClientRect();
+      return {
+        x: r.left + r.width / 2,
+        y: r.top + r.height / 2,
+        tag: el.tagName.toLowerCase(),
+        text: ((el.innerText || el.textContent || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim()).slice(0, 120),
+        selector: selector || '',
+      };
+    })()`;
+    const target = await this.evaluate(expression);
+    if (!target) throw makeError('element not found');
+    await this.sendPage('Input.dispatchMouseEvent', {
+      type: 'mouseMoved',
+      x: Number(target.x) || 0,
+      y: Number(target.y) || 0,
+    });
+    return { ok: true, hovered: { tag: target.tag, text: target.text, selector: target.selector } };
+  }
+
+  async select({ selector, ref, value, label, index } = {}) {
+    if (!selector && (ref === undefined || ref === null)) {
+      throw makeError('select requires selector or ref');
+    }
+    if (value === undefined && label === undefined && index === undefined) {
+      throw makeError('select requires value, label, or index');
+    }
+    let effectiveSelector = selector || null;
+    if (ref !== undefined && ref !== null) effectiveSelector = this._resolveRef(ref);
+    const expression = `(() => {
+      const selector = ${JSON.stringify(effectiveSelector)};
+      const el = selector ? document.querySelector(selector) : null;
+      if (!el) return { error: 'not found' };
+      if (el.tagName !== 'SELECT') return { error: 'not a select element' };
+      const options = Array.from(el.options);
+      let idx = -1;
+      const value = ${JSON.stringify(value ?? null)};
+      const label = ${JSON.stringify(label ?? null)};
+      const index = ${JSON.stringify(index ?? null)};
+      if (index !== null) idx = Number(index);
+      else if (value !== null) idx = options.findIndex((o) => o.value === String(value));
+      else if (label !== null) {
+        const needle = String(label).toLowerCase();
+        idx = options.findIndex((o) => (o.textContent || '').toLowerCase().includes(needle));
+      }
+      if (!Number.isInteger(idx) || idx < 0 || idx >= options.length) return { error: 'option not found' };
+      el.selectedIndex = idx;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return { value: el.value, label: (options[idx].textContent || '').trim().slice(0, 120), index: idx };
+    })()`;
+    const result = await this.evaluate(expression);
+    if (result?.error) throw makeError(result.error);
+    return { ok: true, ...result };
+  }
+
+  async history(action = 'back') {
+    const act = String(action || 'back').toLowerCase();
+    if (!['back', 'forward', 'reload'].includes(act)) {
+      throw makeError('history action must be back, forward, or reload');
+    }
+    if (act === 'reload') {
+      await this.sendPage('Page.reload', { ignoreCache: false });
+    } else {
+      const history = await this.sendPage('Page.getNavigationHistory', {});
+      const entries = Array.isArray(history?.entries) ? history.entries : [];
+      const currentIndex = Number(history?.currentIndex);
+      const targetIndex = act === 'back' ? currentIndex - 1 : currentIndex + 1;
+      if (!Number.isInteger(targetIndex) || targetIndex < 0 || targetIndex >= entries.length) {
+        return { ok: false, action: act, reason: 'no history entry in that direction' };
+      }
+      await this.sendPage('Page.navigateToHistoryEntry', { entryId: entries[targetIndex].id });
+    }
+    await delay(250);
+    let info = { url: '', title: '' };
+    try { info = await this.info(); } catch { /* navigation may still be settling */ }
+    return { ok: true, action: act, url: info?.url || '', title: info?.title || '' };
+  }
+
   async screenshot({ path: outPath = null } = {}) {
     if (outPath !== null && (typeof outPath !== 'string' || !outPath)) {
       throw makeError('screenshot path must be a non-empty string');
