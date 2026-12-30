@@ -12,7 +12,7 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 | 记忆 | `src/memory/{index,embeddings,consolidation}.js` | SQLite 存储（会话、消息、记忆、画像、链接、审计）、向量/词法混合检索、反思抽取与摘要 |
 | 模型 | `src/providers/{index,common,openai,anthropic}.js` | 流式对话、工具调用、重试与错误归一 |
 | 工具 | `src/tools/{index,builtin,hooks,jobs,email}.js`、`src/skills/index.js`、`src/email/index.js` | 工具注册表、审批策略、参数校验、超时/截断、21 个内置工具（含后台作业与 profile_patch）、4 个只读邮件工具（`createEmailTools`）与多账户 IMAP 引擎（`src/email/index.js`，`imapflow` + `mailparser`）、Hooks/denyRules、可执行技能库（`SkillStore`） |
-| 桌面 / 浏览器 / 语音 | `src/computer/index.js`、`native/macos/SPAComputer.swift`、`src/browser/{cdp,tools}.js`、`src/voice/{index,session}.js`、`src/web/voice.js` | 可选桌面操控（macOS Swift 辅助程序，12 个 `desktop_*` 工具，默认关闭）；可选浏览器操控（零依赖 CDP 客户端驱动本机 Chrome，7 个 `browser_*` 工具，默认关闭）；语音转写/合成服务与 Web 语音按钮（本机开源引擎 `whisper.cpp`/`ffmpeg`/`piper`，经 REST 暴露） |
+| 桌面 / 浏览器 / 语音 | `src/computer/index.js`、`native/macos/SPAComputer.swift`、`src/browser/{cdp,tools}.js`、`src/voice/{index,session}.js`、`src/web/voice.js` | 可选桌面操控（macOS Swift 辅助程序，13 个 `desktop_*` 工具，默认关闭，支持应用允许/阻止策略）；可选浏览器操控（零依赖 CDP 客户端驱动本机 Chrome，12 个 `browser_*` 工具，默认关闭）；语音转写/合成服务与 Web 语音按钮/流式分块朗读（本机开源引擎 `whisper.cpp`/`ffmpeg`/`piper`，TTS 另支持 macOS 内置 `say`，经 REST 暴露） |
 | 远程与移动端 | `src/remote/*`、`src/relay/server.js`、`src/mobile/*`、`mobile/` | E2EE 网关（P-256 ECDH/ECDSA + HKDF + AES-256-GCM）、直连 WSS / 中转 Relay、WebSocket 协议、移动 PWA 与 uni-app 跨端 App（HarmonyOS Next / iOS / Android / H5） |
 | P1 核心 | `src/core/{delegator,watchdog}.js`、`src/memory/layers.js`、`src/server/{audit,stats}.js` | Router/Worker 委派、停滞看门狗、分层档案（human/persona/active_task/general）、审计与统计 |
 | MCP | `src/mcp/client.js` | 零依赖 stdio MCP 客户端与管理器 |
@@ -55,8 +55,12 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
              "denyRules": [], "hooks": [], // hooks: [{ id?, event: "preToolUse"|"postToolUse"|"stop", tool?, match?, flags?, action, reason? }]
              "jobs": { "maxJobs": 16, "maxOutputBytes": 1048576, "retentionMs": 3600000 } },
   "mcp": { "servers": {} },                   // name -> { command, args, env, cwd, timeoutMs }
-  "agents": { "default": "spa", "dsh": { "enabled": true, "command": "dsh", "profile": "headless", "permissionMode": "read-only", "approvalPolicy": "never", "addDirs": [], "timeoutMs": 600000, "maxOutputChars": 12000 } },
-  "computer": { "enabled": false, "helperPath": "", "timeoutMs": 30000 },
+  "agents": { "default": "spa",
+              "dsh": { "enabled": true, "command": "dsh", "profile": "headless", "permissionMode": "read-only", "approvalPolicy": "never", "addDirs": [], "timeoutMs": 600000, "maxOutputChars": 12000 },
+              "local": { "enabled": false, "baseUrl": "http://127.0.0.1:8000/v1", "model": "glimmer_1_5", "apiKey": "", "maxSteps": 8, "tokenBudget": 16384, "maxOutputTokens": 2048, "temperature": 0.2, "timeoutMs": 300000, "commandTimeoutMs": 120000, "maxOutputChars": 12000, "maxToolOutputChars": 16000, "permissions": "write" } },
+  "budget": { "maxTotalTokensPerRun": 0, "maxTotalTokensPerDay": 0, "warnAtPercent": 80 },
+  "pricing": {}, // provider/model -> { inputPerMillion, outputPerMillion, currency? }（USD）
+  "computer": { "enabled": false, "helperPath": "", "timeoutMs": 30000, "allowedApps": [], "blockedApps": [] },
   "browser": { "enabled": false, "headless": true, "executablePath": "", "userDataDir": "", "chromeArgs": [], "timeoutMs": 30000 },
   "voice": { "enabled": true, "language": "zh",
              "asr": { "engine": "whisper.cpp", "binary": "whisper-cli", "model": "", "ffmpeg": "ffmpeg", "timeoutMs": 120000 },
@@ -79,9 +83,9 @@ SPA 是 local-first、memory-native 的个人智能体：在可插拔 LLM（Olla
 
 P2 追加配置键（默认值以 `src/config.js` 为准，均可经 `GET|PUT /api/features/config/:feature` 读取/修改并原子写回 `config.json`）：`memory.relations = {enabled:true, autoLink:true, defaultRelation:'similar', allowed:['similar','supports','contradicts','causes','refines'], minWeight:0.55}`；`memory.dreaming = {enabled:false, intervalMs:21600000, idleAfterMs:1800000, maxSessions:10, maxMessagesPerSession:20, maxMemories:100, maxProposals:10, requireConfirmation:true}`；`agent.proactive = {enabled:false, intervalMs:300000, confidenceThreshold:0.75, maxCandidates:5, maxContextChars:6000, requireConfirmation:true}`；`triggers = {enabled:false, maxThreads:50, maxEventsPerThread:200, allowSlowPath:true}`。`memory.relations.enabled` 表示是否创建新的类型化链接与自动链接（旧的 `similar` 链接仍可读）；`dreaming` / `proactive` / `triggers` 默认关闭。
 
-**多 Agent 适配器配置（LoopForge 借鉴 Phase 1）**：`agents.default` 为 `delegated_run` 未显式指定 `agent` 时的默认适配器 id（默认 `spa`，即内置 Worker）。`agents.dsh`：`enabled`（默认 `true`）、`command`（默认 `dsh`；环境变量 `SPA_DSH_BIN` 优先于它）、`profile`（默认 `headless`）、`permissionMode`（`read-only|workspace-write|danger-full-access`，默认 `read-only`）、`approvalPolicy`（`ask|never`，默认 `never`）、`addDirs`（额外可访问目录，必须为绝对路径，默认 `[]`）、`timeoutMs`（默认 `600000`）、`maxOutputChars`（默认 `12000`）。`loadConfig` 要求 `agents` 与 `agents.dsh` 为普通对象（缺省时由默认值补齐）。模型经 `delegated_run` 的工具参数只能选择适配器与可选 `session_id`，**不能覆盖** `permissionMode` / `approvalPolicy` / `addDirs`。
+**多 Agent 适配器配置（LoopForge 借鉴 Phase 1）**：`agents.default` 为 `delegated_run` 未显式指定 `agent` 时的默认适配器 id（默认 `spa`，即内置 Worker）。`agents.local`：`enabled`（默认 `false`，启用后注册 id `local`）、`baseUrl`（默认 `http://127.0.0.1:8000/v1`）、`model`（默认 `glimmer_1_5`）、`apiKey`（支持 `env:VAR`）、`maxSteps`（默认 8）、`tokenBudget`（默认 16384）、`maxOutputTokens`（默认 2048）、`temperature`（0.2）、`timeoutMs`（300000）、`commandTimeoutMs`（120000）、`maxOutputChars`（12000）、`maxToolOutputChars`（16000）、`permissions`（`read` 或 `write`，默认 `write`，只影响本地 Worker 暴露的工具集合，不能覆盖工作区边界）。顶层 `budget.{maxTotalTokensPerRun,maxTotalTokensPerDay,warnAtPercent}` 默认 `0/0/80`；`pricing` 为 `{ "<provider>/<model>" | "<model>" | "<provider>": { inputPer1M, outputPer1M } }`（美元）。`agents.dsh`：`enabled`（默认 `true`）、`command`（默认 `dsh`；环境变量 `SPA_DSH_BIN` 优先于它）、`profile`（默认 `headless`）、`permissionMode`（`read-only|workspace-write|danger-full-access`，默认 `read-only`）、`approvalPolicy`（`ask|never`，默认 `never`）、`addDirs`（额外可访问目录，必须为绝对路径，默认 `[]`）、`timeoutMs`（默认 `600000`）、`maxOutputChars`（默认 `12000`）。`loadConfig` 要求 `agents` 与 `agents.dsh` 为普通对象（缺省时由默认值补齐）。模型经 `delegated_run` 的工具参数只能选择适配器与可选 `session_id`，**不能覆盖** `permissionMode` / `approvalPolicy` / `addDirs`。
 
-**多端操控与语音配置**：`computer.enabled`（默认 `false`）、`helperPath`（可选自定义辅助程序路径；空时按需用 `swiftc` 编译 `native/macos/SPAComputer.swift` 并缓存，macOS 默认缓存到 `SPA_DESKTOP_CACHE` 或 `~/.spa/bin`）、`timeoutMs`（默认 30000）。`browser.enabled`（默认 `false`）、`headless`（默认 `true`）、`executablePath`（空时自动探测或读 `SPA_CHROME_PATH`）、`userDataDir`、`chromeArgs`、`timeoutMs`（默认 30000）。`voice.enabled`（默认 `true`）、`language`（默认 `zh`）、`asr.{engine,binary,model,ffmpeg,timeoutMs}`、`tts.{engine,binary,model,voice,timeoutMs}`；ASR/TTS 引擎与模型需本机安装，未配置模型或缺少可执行文件时 `/api/voice/status` 返回 `available:false` 与原因，转录/合成返回 503。
+**多端操控与语音配置**：`computer.enabled`（默认 `false`）、`helperPath`（可选自定义辅助程序路径；空时按需用 `swiftc` 编译 `native/macos/SPAComputer.swift` 并缓存，macOS 默认缓存到 `SPA_DESKTOP_CACHE` 或 `~/.spa/bin`）、`timeoutMs`（默认 30000）、`allowedApps` / `blockedApps`（应用名或 bundle id 通配策略；非空 `allowedApps` 时只允许匹配的应用，`blockedApps` 优先拒绝，影响 `desktop_focus_app` 与 `desktop_active_app` 查询以及 `desktop_screenshot`/AX 的目标应用）。`browser.enabled`（默认 `false`）、`headless`（默认 `true`）、`executablePath`（空时自动探测或读 `SPA_CHROME_PATH`）、`userDataDir`、`chromeArgs`、`timeoutMs`（默认 30000）。`voice.enabled`（默认 `true`）、`language`（默认 `zh`）、`asr.{engine,binary,model,ffmpeg,timeoutMs}`、`tts.{engine,binary,model,voice,timeoutMs}`（`engine` 支持 `piper` 与 macOS 内置 `say`；`say` 不需要模型，使用 `-o out --file-format=WAVE --data-format=LEI16@22050` 输出 WAV，可用 `voice` 指定系统语音）；ASR/TTS 引擎与模型需本机安装，未配置模型或缺少可执行文件时 `/api/voice/status` 返回 `available:false` 与原因，转录/合成返回 503。Web 端流式朗读按中文/英文句末标点或 160 字符分块调用 `/api/voice/speak` 并顺序播放，生成中再次点击麦克风会停止播放并进入下一轮录音（barge-in 为 UI 层实现，音频仍为整段合成而非逐字 PCM 流）。
 
 `resolveSecret` 与嵌入模块每次调用都会解析 `env:VAR`、`${VAR}`，其余按字面量处理，因此在运行中更换环境变量无需重载模块。`redactSecrets` 会遮盖 `sk-…`、`Bearer …`、`key=…` 等模式。
 
@@ -228,14 +232,15 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 
 邮件引擎只读、不发送邮件、不修改邮箱状态（`BODY.PEEK`），连接空闲超时默认 60s，`email.timeoutMs` 默认 30000。
 
-**桌面操控工具（12 个，`src/computer/index.js`，仅在 `config.computer.enabled === true` 且 `registerComputerTools` 收到 driver/可创建 driver 时注册；默认关闭）**
+**桌面操控工具（13 个，`src/computer/index.js`，仅在 `config.computer.enabled === true` 且 `registerComputerTools` 收到 driver/可创建 driver 时注册；默认关闭）**
 
 由 `registerComputerTools({ registry, config, driver?, env?, logger? })` 注册，`source:'computer'`；真实驱动 `createDesktopDriver({ config, env, runner? })` 在 macOS 上按需编译 `native/macos/SPAComputer.swift`（`swiftc`，首次编译需 Xcode Command Line Tools），以 kebab-case 位置参数调用辅助程序，非 macOS 或缺少辅助程序时抛 `UNSUPPORTED_PLATFORM` / 对应错误。所有工具都只是把参数校验后转给 driver；危险操作仍受审批策略控制（默认 ask）。
 
 | 名称 | 风险 | 参数 | 行为摘要 |
 |---|---|---|---|
 | `desktop_check_permissions` | read | `{ request? }` | 检查（`request:true` 时请求）macOS 辅助功能与屏幕录制权限；请求可能弹系统授权提示 |
-| `desktop_screenshot` | privacy | `{ path? }` | 截屏写 PNG（默认临时路径）；需屏幕录制权限，隐私敏感 |
+| `desktop_screenshot` | privacy | `{ path? }` | 截屏写 PNG（默认工作区 `screenshots/desktop-*.png`，路径限制在工作区内）；需屏幕录制权限，隐私敏感 |
+| `desktop_active_app` | read | `{}` | 返回当前前台应用的 name/bundleId/pid（受 `allowedApps`/`blockedApps` 策略约束） |
 | `desktop_list_apps` | read | `{}` | 列出运行中的 macOS 应用 |
 | `desktop_focus_app` | exec | `{ app }` | 将应用带到前台 |
 | `desktop_click` | exec | `{ x, y, button?='left'|'right', count?=1|2 }` | 绝对屏幕坐标点击（可右键/双击） |
@@ -247,7 +252,7 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 | `desktop_ax_click` | exec | `{ index }` | 点击上次快照指定 index 的元素 |
 | `desktop_ax_set_value` | exec | `{ index, text }` | 设置上次快照指定 index 元素的文本值 |
 
-**浏览器操控工具（7 个，`src/browser/tools.js`，仅在 `config.browser.enabled === true` 且 `registerBrowserTools` 启用时注册；默认关闭）**
+**浏览器操控工具（12 个，`src/browser/tools.js`，仅在 `config.browser.enabled === true` 且 `registerBrowserTools` 启用时注册；默认关闭）**
 
 零第三方依赖的 Chrome DevTools Protocol 客户端（`src/browser/cdp.js`，内置最小 WebSocket 实现），启动/连接本机 Chrome/Chromium 并在临时用户目录中运行；`createBrowserManager` 管理会话，`close()` 清理浏览器与临时 profile。工具 `source:'browser'`，危险/隐私操作同样受审批策略控制。
 
@@ -258,14 +263,20 @@ await registry.execute('fs_read', { path: 'a.txt' }, { sessionId, signal, onAppr
 | `browser_click` | write | `{ selector?, text?, ref? }` | 按 CSS 选择器、可见文本或快照 ref 点击元素 |
 | `browser_type` | write | `{ text, selector?, ref?, clear?, submit? }` | 向输入框/可编辑元素输入，可先清空并可提交表单 |
 | `browser_press` | write | `{ key }` | 在页面按键（Enter/Tab/Escape/方向键等或单字符） |
-| `browser_screenshot` | privacy | `{ path? }` | 截取页面 PNG（默认临时文件），可能捕获页面内容 |
+| `browser_screenshot` | privacy | `{ path? }` | 截取页面 PNG（默认工作区 `screenshots/browser-*.png`，路径限制在工作区内），可能捕获页面内容 |
+| `browser_wait` | read | `{ selector?, text?, gone?, timeoutMs? }` | 等待元素/文本出现或消失（可组合，默认最多 30s），超时返回失败结构 |
+| `browser_scroll` | write | `{ direction?='down'|'up'|'left'|'right'|'top'|'bottom', amount? }` | 滚动页面并返回滚动位置 |
+| `browser_hover` | write | `{ selector?, text?, ref? }` | 悬停元素 |
+| `browser_select` | write | `{ selector?, ref?, value?, label? }` | 选择 `<select>` 选项 |
+| `browser_history` | network | `{ action:'back'|'forward' }` | 浏览器历史后退/前进 |
 | `browser_close` | write | `{}` | 关闭浏览器会话并清理临时 profile |
 
 **可执行技能库（`src/skills/index.js`）**：`SkillStore({ dir, maxSkillChars })`，方法 `async init()`、`list()`、`get(name)`、`load(name)`（同步读正文并递增 `usage.loads`）、`create({ name, description, body, version, tags, risk, whenToUse, overwrite })`、`update(name, patch)`、`remove(name)`、`async importFrom(source, { overwrite })`、`recordOutcome(name, success)`（统计 `successes`/`failures` 并持久化到 `.usage.json`，尽力写入不阻断主流程）。每个技能为 `<dir>/<name>/SKILL.md`（可选 frontmatter：`name/description/version/tags/risk/whenToUse`），内容含 `<!-- meta: {...} -->` 或纯正文均可解析；名称限制为 `^[a-z0-9][a-z0-9_-]{0,63}$`，拒绝路径穿越与符号链接逃逸。`parseSkillMarkdown` 同步导出供测试。
 
 **多 Agent 委派（`src/agents/*`、`src/core/delegator.js`）**
 - `delegated_run` 由 `src/agents/tool.js` 的 `registerDelegatedRunTool({ registry, config, memory, skills, workspace, delegateTaskFn, agentRegistry, resolveProvider, onApproval, logger, source })` 在服务端与 CLI `openRuntime` 注册，risk `exec`，source 为 `server`（服务端）或 `cli`（CLI）。参数：`input`（必填，非空，≤100000 字符）、`allowed_tools`（仅内置 spa Worker 使用，字符串数组）、`max_steps`（正整数，仅内置 spa Worker 使用）、`agent`（适配器 id，默认 `config.agents.default || 'spa'`，小写、匹配 `^[a-z0-9_-]+$` 且 ≤40 字符）、`session_id`（仅外部适配器使用，续接该适配器的持久会话；传给 `spa` 会被拒绝）。
-- `src/core/delegator.js` 的 `delegateTask({ parentAgent, parentSessionId, input, allowedTools, maxSteps, agent = 'spa', agentOptions, adapterRegistry, signal, onEvent })`：`spa` 走内置 Worker（新建独立会话、默认只暴露只读工具、禁止递归委派），返回值新增 `adapter:'spa'`；其它 id 走外部适配器（`createAgentRegistry({config, env}) ` 当前只注册 `dsh`），不创建 SPA 会话也不要求 Provider。外部路径返回统一形状：`{ adapter, workerSessionId:null, workerTaskId:null, summary, truncated, sessionId, steps, usage, verified:false, status:'completed'|'failed', exitCode?, reason?, error? }`。未知适配器抛 `未知的 agent 适配器 "<id>"（可用：spa, dsh）`。
+- `src/core/delegator.js` 的 `delegateTask({ parentAgent, parentSessionId, input, allowedTools, maxSteps, agent = 'spa', agentOptions, adapterRegistry, signal, onEvent })`：`spa` 走内置 Worker（新建独立会话、默认只暴露只读工具、禁止递归委派），返回值新增 `adapter:'spa'`；其它 id 走外部适配器（`createAgentRegistry({config, env})` 注册 `dsh`；当 `agents.local.enabled === true` 时另注册 `local`），不创建 SPA 会话也不要求 Provider。外部路径返回统一形状：`{ adapter, workerSessionId:null, workerTaskId:null, summary, truncated, sessionId, steps, usage, verified:false, status:'completed'|'failed', exitCode?, reason?, error?, provider?, model?, costUsd? }`。未知适配器抛 `未知的 agent 适配器 "<id>"（可用：spa, dsh[, local]）`。
+- `src/agents/local.js` 的 `LocalOpenAIAdapter`（id `local`，kind `local-openai`，默认关闭，配置 `agents.local`）：调用 OpenAI 兼容 `POST {baseUrl}/chat/completions`（Bearer `apiKey` 可选），内置受限工具集 `fs_read`/`fs_list`/`fs_search`/`fs_write`/`shell_exec`（`permissions:'read'` 或 `'read-only'` 时只暴露只读三个工具）；循环最多 `maxSteps`（默认 8），累计 token 超过 `tokenBudget`（默认 16384）或总耗时超过 `timeoutMs` 停止，shell 命令受 `commandTimeoutMs` 与工作区约束；工具输出截断到 `maxToolOutputChars`，最终 summary 脱敏后截断到 `maxOutputChars`；返回 `status:'completed'|'failed'`、`steps`、`usage`、`provider:'local'`、`model`、`costUsd`（`pricing` 未配置时为 0/null）与 `error/reason`。不流式输出增量、不透传审批（写入/命令按本地 Worker 自身权限模式执行），工作区外路径拒绝。
 - `AgentAdapterRegistry`（`src/agents/index.js`）：`register(adapter)`（校验 `id`、`run` 函数与重复 id）、`get`、`has`、`ids`、`list`；`id` 必须匹配 `^[a-z0-9_-]+$`。内置 `spa` 不注册在表中，`listAgents({config, env, registry})` 返回 `{...spa, enabled:true, available:true}` 加各适配器 `describe()`。
 - `src/agents/dsh.js` 的 `DshAdapter`（id `dsh`，kind `external-cli`）：以 `dsh --profile <profile> --json [--session-id <id>] --permission-mode <m> --approval-policy <p> [--add-dir <绝对路径>...] -` 启动 DSH headless，prompt 经 stdin 传入；Windows 对 `.cmd`/`.bat` 经 `cmd.exe /d /s /c "<line>"` + `windowsVerbatimArguments` 启动。NDJSON 事件归一化为 `{ type:'agent_session'|'agent_status'|'agent_text'|'agent_thinking'|'agent_tool_call'|'agent_tool_result'|'agent_error'|'agent_event', agent:'dsh', ... }`（通过 `onEvent` 转发给调用方）；累计 `step_end.usage`（`inputTokens/outputTokens/totalTokens/cacheReadTokens/cacheWriteTokens/reasoningTokens`），`step_start` 计数为 `steps`。仅当退出码 0 且收到 `final` 事件时 `status:'completed'`；无 `final` 时 summary 回退到已流式文本并带 `error`（`dsh 没有返回 final 事件`）；`final.text` 经 `redactAgentText`（`sk-…`、`Bearer`、`api_key/token/secret/password` 赋值）脱敏后截断到 `maxOutputChars`。`timeoutMs` 超时或 `AbortSignal` 取消会终止进程树（Windows `taskkill /pid <pid> /T /F`，POSIX 进程组）；找不到命令时抛带配置提示的错误。`sessionId` 必须为非空、无控制字符且 ≤200 字符；`permissionMode` / `approvalPolicy` / `addDirs` 在 `buildArgs` 前校验，非法配置直接报错而不是静默降级。
 
@@ -329,14 +340,15 @@ await client.close();
 - `GET /api/state` 另含 `ui.systemPromptConfigured` 与 `email:{accounts, configured}`（`configured` 为凭据齐备的账户数）。
 - `GET /api/voice/status` → `{ enabled, ..., stt:{...asr, available, reason}, tts:{...tts, available, reason} }`：`available` 要求语音启用、模型已配置且可执行文件存在；不可用时给出中文原因（未启用/未配置模型/未找到可执行文件）。
 - `POST /api/voice/transcribe { audio, mimeType? }` → `{ text }`：`audio` 为 base64 编码音频（默认 mimeType `audio/webm`，最大 25MB，JSON 请求体上限 36MB）；空/非法/过大 400，引擎未就绪 503，失败 500 且不泄露内部路径。
-- `POST /api/voice/speak { text }` → 二进制音频（`content-type` 为合成结果或 `audio/wav`，`cache-control: no-store`，`x-content-type-options: nosniff`）；`text` 非空且 ≤20000 字符；引擎错误映射同上。
+- `POST /api/voice/speak { text }` → 二进制音频（`content-type` 为合成结果或 `audio/wav`，`cache-control: no-store`，`x-content-type-options: nosniff`）；`text` 非空且 ≤20000 字符；错误映射同上；`engine:'say'` 返回 `audio/wav` 且不需要模型。
 
 **P1 追加端点（仅这些；不存在的端点不要按文档假设）**
 - `GET /api/audit?limit=&sessionId=&type=&since=&offset=` → `{entries, total, limit, offset}`（limit 上限 500，`since` 为毫秒/ISO 可解析值）；保留策略 `config.audit` 在服务器启动与每小时内部清理，**没有** HTTP prune 端点。
 - `GET /api/stats` → 统计与遥测汇总（实现见 `src/server/stats.js`）。
 - `GET /api/jobs` → 后台作业列表；作业输出/终止通过工具 `job_output`/`job_kill`，**没有** `/api/jobs/:id/*` HTTP 端点。
 - `GET /api/skills` → 技能列表；**没有** `/api/skills/:name` 端点。
-- `GET /api/agents` → `{agents}`：内置 `{id:'spa', label, kind:'internal', enabled:true, available:true, description}` 加各外部适配器的 `describe()`（`{id, label, kind:'external-cli', enabled, available, command, profile, permissionMode, approvalPolicy, resolvedPath?, reason?}`）；只读，不探测登录态或实际调用 CLI。
+- `GET /api/agents` → `{agents}`：内置 `{id:'spa', label, kind:'internal', enabled:true, available:true, description}` 加各外部适配器的 `describe()`（DSH：`{id, label, kind:'external-cli', enabled, available, command, profile, permissionMode, approvalPolicy, resolvedPath?, reason?}`；本地 Worker：`{id:'local', label, kind:'local-openai', enabled, available, baseUrl, model, maxSteps, tokenBudget, resolvedPath?, reason?}`，仅在 `agents.local.enabled === true` 时注册）；只读，不探测登录态或实际调用 CLI。
+- `GET /api/usage?limit=&sessionId=&agent=&provider=` → `{since, summary, recent, budget}`：从 SQLite `usage_ledger` 汇总今日 token、费用、`byAgent`/`byProvider`/`byModel` 与最近明细（`limit` 默认 50、上限 200）；`GET /api/usage/ledger?limit=&offset=&since=&agent=&provider=&sessionId=` → `{entries, total, limit, offset}`（明细倒序，非法 `since` 返回 400）；`GET /api/budget` → `{budget, pricing, today}`（`today` 为今日汇总并带 `since`，`budget` 含 `maxTotalTokensPerRun`/`maxTotalTokensPerDay`/`warnAtPercent`/`todayTokens`/`remainingToday`/`dayPercent`/`exceededToday`/`warningToday`）。本地模型无价格配置时 `costUsd` 为 null 而不报错。
 - `POST /api/tasks {input|message, provider?}` / `GET /api/tasks?limit=&sessionId=&status=` / `GET /api/tasks/:id` → `{task, runs, run}`；**没有** PATCH/DELETE/resume HTTP 端点（恢复用 CLI `spa task resume <id>` 或远程 RPC `tasks.resume`）。
 - `GET /api/memories?q=&limit=&kind=&status=&asOf=&cursor=&scope=` 支持游标分页与时间切片（返回 `memories` 与 `nextCursor`/`linkedIds` 等，详见实现）。
 - `GET /api/profile?block=` 返回 `{profile, blocks}`；`PUT /api/profile` 接受 `block`；`profilePatch` 对应远程 RPC。
@@ -417,7 +429,7 @@ await client.close();
 
 ## 11. 验证
 
-- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限 + 多 Agent 适配器（`tests/agents.test.js`，23 项）+ 独立 App 打包（`tests/app_bundle.test.js`，3 项）+ 多端操控与语音（`tests/desktop.test.js` 8 项、`tests/browser.test.js` 9 项、`tests/voice.test.js` 11 项、`tests/voice_ui.test.js` 3 项、`tests/multimodal.test.js` 4 项）共 36 个测试文件、416 个用例（macOS 实测 414 通过、2 项平台专用用例跳过、0 失败；Windows 预期 414 通过、2 项 POSIX 专用用例跳过，本次未在 Windows 重跑；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`、`tests/agents.test.js`、`tests/app_bundle.test.js`、`tests/desktop.test.js`、`tests/browser.test.js`、`tests/voice.test.js`、`tests/voice_ui.test.js`、`tests/multimodal.test.js`；以实际运行 `npm test` 结果为准。
+- `npm test`：覆盖本地核心 + P1 + P2（记忆关系/Dreaming/Proactive/Triggers/服务端/Web 面板）+ 远程/移动端 + 邮件/系统提示词 + 对话权限 + 多 Agent 适配器（`tests/agents.test.js`，23 项）+ 独立 App 打包（`tests/app_bundle.test.js`，3 项）+ 多端操控与语音（`tests/desktop.test.js` 9 项、`tests/browser.test.js` 9 项、`tests/voice.test.js` 13 项、`tests/voice_ui.test.js` 4 项、`tests/multimodal.test.js` 4 项、`tests/local_worker.test.js` 4 项、`tests/budget_usage.test.js` 5 项）共 38 个测试文件、429 个用例（macOS 实测 427 通过、2 项平台专用用例跳过、0 失败；Windows 预期 427 通过、2 项 POSIX 专用用例跳过，本次未在 Windows 重跑；`NODE_TLS_REJECT_UNAUTHORIZED=0` 会使 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效）。新增测试：`tests/memory_relations.test.js`、`dreaming.test.js`、`proactive.test.js`、`triggers.test.js`、`p2_server.test.js`、`p2_web.test.js`、`tests/agents.test.js`、`tests/app_bundle.test.js`、`tests/desktop.test.js`、`tests/browser.test.js`、`tests/voice.test.js`、`tests/voice_ui.test.js`、`tests/multimodal.test.js`、`tests/local_worker.test.js`、`tests/budget_usage.test.js`；以实际运行 `npm test` 结果为准。
 - `npm run test:ui`：真实 Electron 窗口端到端冒烟（生成 `ops/` 下截图，需图形会话）。
 - `npm run demo`：用内置 mock 模型离线运行单次演示（`--ask "请用工具告诉我现在时间"`，触发 `time_now` 工具调用）；`npm run demo:serve` 启动常驻演示服务；`npm run verify`：自检（必需文件、语法、API 路由、版本号并运行测试）。
 - `node scripts/ui-smoke.cjs`、`node scripts/verify.mjs`、`node scripts/demo.mjs` 可单独运行。

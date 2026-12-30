@@ -58,7 +58,7 @@ flowchart TB
 
   subgraph Cap["能力层"]
     Reg["ToolRegistry · src/tools/index.js"]
-    Builtin["21 个内置工具 + 4 个只读邮件工具 · 可选 12 desktop_* / 7 browser_* 工具"]
+    Builtin["21 个内置工具 + 4 个只读邮件工具 · 可选 13 desktop_* / 12 browser_* 工具 · 可选本地 OpenAI Worker"]
     MCP["McpClient / McpManager · src/mcp/client.js"]
   end
 
@@ -488,9 +488,10 @@ P1 抽取扩展：`extractMemories()` 支持对已有记忆的 `add / update / i
 
 ### 6.4.2 桌面 / 浏览器操控与语音（可选）
 
-- **桌面操控（`src/computer/index.js` + `native/macos/SPAComputer.swift`）**：默认关闭，仅当 `config.computer.enabled === true` 时 `registerComputerTools({registry, config, env, driver?})` 才会注册 12 个 `desktop_*` 工具（`source:'computer'`；`read` 2 个、`privacy` 2 个、`exec` 8 个）。真实驱动 `createDesktopDriver` 在 macOS 上按需用 `swiftc` 编译 Swift 辅助程序（缓存到 `SPA_DESKTOP_CACHE` 或 `<home>/bin`），工具调用转成 kebab-case 子命令与位置参数；辅助程序基于 AXUIElement、CGEvent、CoreGraphics 实现权限检查/请求、截屏、应用列表/聚焦、鼠标/键盘、辅助功能树快照与元素点击/设值。测试机已编译并验证 `check-permissions`、`list-apps`；辅助功能/屏幕录制未授权时真实鼠标键盘与截屏操作需用户授权。`close()` 清理辅助程序。所有工具参数由 `ToolRegistry` 校验，危险操作走审批策略（默认 ask）。
-- **浏览器操控（`src/browser/{cdp,tools}.js`）**：默认关闭，仅当 `config.browser.enabled === true` 时 `registerBrowserTools` 注册 7 个 `browser_*` 工具（`source:'browser'`；`read` 1、`network` 1、`write` 4、`privacy` 1）。`src/browser/cdp.js` 是零第三方依赖的 CDP 客户端（内置最小 WebSocket 实现），自动探测本机 Chrome/Chromium（或 `browser.executablePath` / `SPA_CHROME_PATH`），用临时 user-data-dir 启动，支持导航、DOM 可见文本与可交互元素快照（refs）、选择器/文本/ref 点击、输入与动作、按键、截图与关闭。管理器的 `close()` 在进程退出时终止浏览器并清理临时 profile；工具参数由 schema 校验。真实 Chrome 的启动/快照/导航由 `tests/browser.test.js` 冒烟覆盖（未安装 Chrome 时该用例跳过）。
-- **语音服务（`src/voice/{index,session}.js`）**：`createVoiceService({config, env, ...})` 归一化 `voice` 配置，`status()` 返回 ASR/TTS 的引擎、模型是否配置、二进制是否可用；`transcribe({audio, mimeType})` 将音频写入临时文件，经 `ffmpeg` 转码为 16kHz 单声道 WAV 后调用 `whisper.cpp`（`whisper-cli`）输出文本；`synthesize({text})` 调用 `piper` 生成 WAV（可选 `voice` 参数），清理临时文件并做超时/取消控制。未配置模型或缺少二进制/引擎时返回结构化错误，HTTP 层映射为 400/500/503，不泄露临时路径。`src/voice/session.js` 的 `VoiceSession` 封装转写→Agent 回答→语音合成闭环；Web 端通过 `/api/voice/status`、`/api/voice/transcribe`、`/api/voice/speak` 与 `src/web/voice.js` 的麦克风/朗读按钮接入（媒体权限仅对同源页面授予；`WEB_CSP` 允许 `media-src 'self' blob:`）。本机未安装 `whisper-cli`/`piper`/`ffmpeg` 与模型，真实语音链路未做端到端验证；`tests/voice.test.js` 用注入 runner 覆盖命令构造、错误与清理。
+- **桌面操控（`src/computer/index.js` + `native/macos/SPAComputer.swift`）**：默认关闭，仅当 `config.computer.enabled === true` 时 `registerComputerTools({registry, config, env, driver?})` 才会注册 13 个 `desktop_*` 工具（`source:'computer'`；含 `desktop_active_app` 与跨平台 `check_permissions`/`list_apps`，其余操作仍走 `ask` 审批）。新增 `computer.allowedApps` / `computer.blockedApps` 策略：`blockedApps` 优先拦截目标应用，`allowedApps` 非空时仅允许列出的应用；`desktop_screenshot` 默认写入工作区临时文件，拒绝工作区外路径。真实驱动 `createDesktopDriver` 在 macOS 上按需用 `swiftc` 编译 Swift 辅助程序（缓存到 `SPA_DESKTOP_CACHE` 或 `<home>/bin`），工具调用转成 kebab-case 子命令与位置参数；辅助程序基于 AXUIElement、CGEvent、CoreGraphics 实现权限检查/请求、截屏、应用列表/聚焦、鼠标/键盘、辅助功能树快照与元素点击/设值。测试机已编译并验证 `check-permissions`、`list-apps`；辅助功能/屏幕录制未授权时真实鼠标键盘与截屏操作需用户授权。`close()` 清理辅助程序。所有工具参数由 `ToolRegistry` 校验，危险操作走审批策略（默认 ask）。
+- **浏览器操控（`src/browser/{cdp,tools}.js`）**：默认关闭，仅当 `config.browser.enabled === true` 时 `registerBrowserTools` 注册 12 个 `browser_*` 工具（`source:'browser'`；新增 `browser_wait`、`browser_scroll`、`browser_hover`、`browser_select`、`browser_history`，均走风险分级与审批）。`src/browser/cdp.js` 是零第三方依赖的 CDP 客户端（内置最小 WebSocket 实现），自动探测本机 Chrome/Chromium（或 `browser.executablePath` / `SPA_CHROME_PATH`），用临时 user-data-dir 启动，支持导航、DOM 可见文本与可交互元素快照（refs）、选择器/文本/ref 点击、输入与动作、按键、截图与关闭。管理器的 `close()` 在进程退出时终止浏览器并清理临时 profile；工具参数由 schema 校验。真实 Chrome 的启动/快照/导航由 `tests/browser.test.js` 冒烟覆盖（未安装 Chrome 时该用例跳过）。
+- **语音服务（`src/voice/{index,session}.js`）**：`createVoiceService({config, env, ...})` 归一化 `voice` 配置，`status()` 返回 ASR/TTS 的引擎、模型是否配置、二进制是否可用；`transcribe({audio, mimeType})` 将音频写入临时文件，经 `ffmpeg` 转码为 16kHz 单声道 WAV 后调用 `whisper.cpp`（`whisper-cli`）输出文本；`synthesize({text})` 优先调用 `piper` 生成 WAV（可选 `voice` 参数；`tts.engine` 另支持 macOS 内置 `say` 的开源替代/本地回退，生成 AIFF 再转 WAV），清理临时文件并做超时/取消控制。未配置模型或缺少二进制/引擎时返回结构化错误，HTTP 层映射为 400/500/503，不泄露临时路径。`src/voice/session.js` 的 `VoiceSession` 封装转写→Agent 回答→语音合成闭环；Web 端通过 `/api/voice/status`、`/api/voice/transcribe`、`/api/voice/speak` 与 `src/web/voice.js` 的麦克风/朗读按钮接入（媒体权限仅对同源页面授予；`WEB_CSP` 允许 `media-src 'self' blob:`）；自动朗读支持按句分块流式读出的队列并可在用户再次开口或点击停止时立刻打断已排队音频。本机未安装 `whisper-cli`/`piper`/`ffmpeg` 与模型，未做真实麦克风语音端到端验证；`say` 真实合成 WAV 已由 `tests/voice.test.js` 覆盖（有 say 时），其余由注入 runner 覆盖命令构造、错误与清理。
+- **本地 OpenAI Worker（`src/agents/local.js`）**：`LocalOpenAIAdapter` 通过 OpenAI 兼容 `/chat/completions` 驱动本地小参数模型，带 `fs_read`/`fs_list`/`fs_search`/`fs_write`/`shell_exec` 工具循环、`permissions`（默认 `write`，`read-only` 禁止写入与命令）、`maxSteps`、`tokenBudget`、`timeoutMs` 与 `commandTimeoutMs`；返回标准化委派结果（含 provider/model/usage/costUsd）。默认关闭（`agents.local.enabled`），启用后以 `agent:"local"` 调用 `delegated_run`；不支持流式增量与审批透传。顶层 `budget`（单次/每日 token 上限与告警阈值）与 `pricing`（每百万 token 单价）驱动 Agent 预算事件与 `usage_ledger` 账本，`/api/usage`、`/api/usage/ledger`、`/api/budget` 提供查询。
 
 ### 6.5 MCP 桥接与失败隔离
 
@@ -680,9 +681,10 @@ stateDiagram-v2
 | `task.verification` / `task.reflection` | `true` / `true` | 收尾任务核验开关 / 失败时记录反思开关 |
 | `task.stallThreshold` / `task.maxRepairAttempts` / `task.maxEvidence` | `3` / `1` / `200` | 同一工具同参数重复多少次判定停滞 / 核验未通过后的自动修复重试次数 / 任务持久化的证据条数上限 |
 | `skills.dir` | `''`（默认 `<home>/skills`） | 可执行技能库目录；目录下每个子目录含一个 `SKILL.md` |
-| `computer` | `{enabled:false, helperPath:'', timeoutMs:30000}` | 可选桌面操控；启用后在 macOS 按需编译 `native/macos/SPAComputer.swift` 并缓存（`SPA_DESKTOP_CACHE` 或 `~/.spa/bin`）；注册 12 个 `desktop_*` 工具 |
-| `browser` | `{enabled:false, headless:true, executablePath:'', userDataDir:'', chromeArgs:[], timeoutMs:30000}` | 可选浏览器操控；经 CDP 驱动本机 Chrome/Chromium（`SPA_CHROME_PATH` 可覆盖可执行文件）；注册 7 个 `browser_*` 工具 |
-| `voice` | `{enabled:true, language:'zh', asr:{engine:'whisper.cpp', binary:'whisper-cli', model:'', ffmpeg:'ffmpeg', timeoutMs:120000}, tts:{engine:'piper', binary:'piper', model:'', voice:'', timeoutMs:120000}}` | 语音转写/合成；需本机安装 whisper.cpp/ffmpeg/piper 与模型并配置 `asr.model`/`tts.model` 后才 available |
+| `computer` | `{enabled:false, helperPath:'', timeoutMs:30000, allowedApps:[], blockedApps:[]}` | 可选桌面操控；启用后在 macOS 按需编译 `native/macos/SPAComputer.swift` 并缓存（`SPA_DESKTOP_CACHE` 或 `~/.spa/bin`）；注册 13 个 `desktop_*` 工具；应用白/黑名单与工作区截图边界 |
+| `browser` | `{enabled:false, headless:true, executablePath:'', userDataDir:'', chromeArgs:[], timeoutMs:30000}` | 可选浏览器操控；经 CDP 驱动本机 Chrome/Chromium（`SPA_CHROME_PATH` 可覆盖可执行文件）；注册 12 个 `browser_*` 工具 |
+| `voice` | `{enabled:true, language:'zh', asr:{engine:'whisper.cpp', binary:'whisper-cli', model:'', ffmpeg:'ffmpeg', timeoutMs:120000}, tts:{engine:'piper', binary:'piper', model:'', voice:'', timeoutMs:120000}}` | 语音转写/合成；ASR 需 whisper.cpp/ffmpeg 与 `asr.model`，TTS 用 piper 与 `tts.model` 或 macOS `say` 本地合成；Web 支持分块朗读与打断
+| `agents.local` / `budget` / `pricing` | `{enabled:false, baseUrl:'http://127.0.0.1:8000/v1', model:'glimmer_1_5', maxSteps:8, tokenBudget:16384, permissions:'write', ...}` / `{maxTotalTokensPerRun:0, maxTotalTokensPerDay:0, warnAtPercent:80}` / `{}` | 本地 OpenAI 兼容 Worker（默认关闭）、单次/每日 token 预算与告警、按 provider/model 的每百万 token 单价（USD） |
 
 运行时派生字段：`config.home`、`config.dataDir`（`<home>/data`）、`config.dbPath`（`<home>/data/spa.db`）、`config.agent.workspace`、`config.tools.workspace`。`startServer()` 额外支持不在 `config.json` 中的选项：`approvalTimeoutMs`（默认 180000）、`fetchImpl`、`silent`。
 
@@ -726,11 +728,13 @@ stateDiagram-v2
 | `tests/skills.test.js` | 16 | `SkillStore` 初始化、frontmatter/tag 解析、缺失 frontmatter 回退、list/get/load 计数、create/update/remove、非法名称与路径穿越拒绝、importFrom 文件/目录/名称清洗、usage 持久化与损坏容错、符号链接/junction 逃逸防护、`parseSkillMarkdown` |
 | `tests/agents.test.js` | 23 | `agents` 配置默认值与对象校验；`DshAdapter.buildArgs`（profile/`--json`/`session-id`/`--add-dir`/非法 `permissionMode`/`approvalPolicy`/相对 addDirs/控制字符 sessionId 抛错）；`redactAgentText`；`describe()` 可用/不可用/禁用/`SPA_DSH_BIN`；用 fake 可执行文件离线跑 NDJSON 事件流、usage 累计、steps、argv/stdin/cwd、错误退出与 stderr 脱敏、exit 0 无 final、坏行忽略、`maxOutputChars` 截断、超时与 abort 进程树终止；`AgentAdapterRegistry` 校验；`listAgents`；`delegateTask` 的 `agent:'DSH'` 归一化结果、`session_id` 转发、未知适配器与空 input 错误；`delegated_run` 参数 schema 与 handler 转发/校验；服务端 `GET /api/agents` 与 `/api/tools` 中 `delegated_run` 参数；CLI `spa agents` 与 `--help` |
 | `tests/features.test.js` | 6 | 记忆提案/批准/冲突替换/拒绝；Agent `fs_write` 任务核验通过；Shell 非零退出码触发自动修复后仍 `TASK_UNVERIFIED`；重复工具调用停滞检测 `STALLED` + `task_stalled`；系统提示列出技能、`skill_load` 注入正文与使用计数；服务端提案列表/批准/拒绝路由与 404 |
-| `tests/desktop.test.js` | 8 | 桌面驱动：默认关闭不注册；配置启用后注册 12 个 `desktop_*` 工具及风险（screenshot/ax_snapshot 为 privacy、其余 exec/read）；参数校验拒绝非法坐标/缺失必填/未知字段且不调用 driver；driver 不可用时错误；kebab-case 参数转发与 driver 调用映射；runChild 执行协议与超时；Swift 辅助程序编译缓存/协议解析 |
-| `tests/browser.test.js` | 9 | 浏览器工具与 CDP：默认关闭不注册；配置启用注册 7 个 `browser_*` 与风险；参数校验/必填；CDP 消息编号与事件解析、最小 WebSocket 帧编解码、管理器会话生命周期与 close 清理；工具 handler 转发与错误传播；真实 Chrome 启动/导航/快照/关闭冒烟（Chrome 不存在则跳过） |
-| `tests/voice.test.js` | 11 | 语音服务：配置归一化与默认值、enabled=false 报错、状态可用性/原因；whisper.cpp 命令参数与 ffmpeg 转码、piper 合成 WAV 与 voice、临时文件清理、超时/取消/非零退出/缺二进制/模型错误与错误码；VoiceSession 转写—合成流程与空文本处理 |
-| `tests/voice_ui.test.js` | 3 | Web 语音控件静态接线（麦克风/朗读按钮、`src/web/voice.js`、CSP `media-src`）、`cleanSpeechText` 清理思考块/代码/URL/空白、朗读截断与错误降级 |
-| `tests/multimodal.test.js` | 4 | 语音 REST（status/transcribe/speak 参数校验、base64/大小、引擎错误映射 503/500、返回音频与脱敏）；默认关闭时桌面/浏览器工具不注册；显式启用时经注入 manager/driver 注册 19 个工具并走审批策略；服务端注入 voiceService 替身 |
+| `tests/desktop.test.js` | 9 | 桌面驱动：默认关闭不注册；配置启用后注册 13 个 `desktop_*` 工具及风险；`check_permissions`/`list_apps` 豁免平台限制、其余操作在非 macOS 明确报不支持；`allowedApps`/`blockedApps` 策略（blocked 优先、allowed 非空白名单、空目标拒绝）；`active_app` 与参数校验；工作区截图路径边界；kebab-case 参数转发与 driver 映射；runChild 协议与超时；Swift 辅助程序编译缓存/协议解析 |
+| `tests/browser.test.js` | 9 | 浏览器工具与 CDP：默认关闭不注册；配置启用注册 12 个 `browser_*` 与风险；新增 wait/scroll/hover/select/history 参数与行为、截图路径边界在工作区内；参数校验/必填；CDP 消息编号与事件解析、最小 WebSocket 帧编解码、管理器会话生命周期与 close 清理；工具 handler 转发与错误传播；真实 Chrome 启动/导航/快照/关闭冒烟（Chrome 不存在则跳过） |
+| `tests/voice.test.js` | 13 | 语音服务：配置归一化与默认值、enabled=false 报错、状态可用性/原因；whisper.cpp 命令参数与 ffmpeg 转码、piper 合成 WAV 与 voice、`say` 引擎命令参数与真实 macOS 合成 WAV（有 say 时）、临时文件清理、超时/取消/非零退出/缺二进制/模型错误与错误码；VoiceSession 转写—合成流程与空文本处理 |
+| `tests/voice_ui.test.js` | 4 | Web 语音控件静态接线（麦克风/朗读按钮、`src/web/voice.js`、CSP `media-src`）、`cleanSpeechText` 清理思考块/代码/URL/空白、朗读截断与错误降级、按句分块流式朗读队列与再次开口打断 |
+| `tests/multimodal.test.js` | 4 | 语音 REST（status/transcribe/speak 参数校验、base64/大小、引擎错误映射 503/500、返回音频与脱敏）；默认关闭时桌面/浏览器工具不注册；显式启用时经注入 manager/driver 注册 25 个工具（13 桌面 + 12 浏览器）并走审批策略；服务端注入 voiceService 替身 |
+| `tests/local_worker.test.js` | 4 | `LocalOpenAIAdapter`：默认关闭、配置校验/describe、mock OpenAI 兼容端点工具循环与结果归一化、权限与 token 预算/步数/超时/取消；真实 Muse 可选冒烟 |
+| `tests/budget_usage.test.js` | 5 | 预算与账本：`normalizeBudget`/`computeCostUsd`/`evaluateBudget`、SQLite `usage_ledger` 记录/过滤/汇总、Agent 预算告警/超限停止并落账、`/api/usage` 汇总与 `/api/usage` 日预算进度、`/api/usage/ledger` 与 `/api/budget` REST |
 
 ### 10.2 运行结果与命令
 
@@ -738,7 +742,7 @@ stateDiagram-v2
 
 在 macOS arm64 + Node `v24.24.0` 上实测（独立 App 打包增量）：修复 `tests/agents.test.js` 的 `samePath` 为 `fs.realpathSync.native` 规范化后，`npm test` → **381 tests, 379 pass, 0 fail, 2 skipped**（跳过项为 Windows 专用断言），`npm run verify` 静态自检与测试全部通过；`npm run build:app` 生成 `dist/SPA.app`（约 265 MB），`SPA_SMOKE=1 dist/SPA.app/Contents/MacOS/SPA` 在继承 `ELECTRON_RUN_AS_NODE=1` 的环境下仍输出 `SPA_DESKTOP_READY` 并退出 0；`open -n dist/SPA.app` 启动后常驻并监听随机 `127.0.0.1` 端口。
 
-在 macOS arm64 + Node `v24.24.0` 上实测（多端操控与语音增量）：`npm test` → **416 tests, 414 pass, 0 fail, 2 skipped**（跳过项为平台专用断言；真实 Chrome 冒烟通过），`npm run verify` 静态自检与测试全部通过；`SPAComputer.swift` 经 `swiftc` 编译成功，`check-permissions` 返回 `{ok:true, accessibility:false, screenRecording:false}`、`list-apps` 返回应用列表（测试机未授予辅助功能/屏幕录制权限，因此未实测真实鼠标键盘/AX 操控与截屏）；`tests/browser.test.js` 启动真实 Chrome 完成导航/快照/关闭；`whisper-cli`/`piper`/`ffmpeg` 与模型本机未安装，语音引擎调用仅由注入 runner 的 hermetic 测试验证，未做真实麦克风/扬声器端到端验证。
+在 macOS arm64 + Node `v24.24.0` 上实测（多端操控与语音增量）：`npm test` → **429 tests, 427 pass, 0 fail, 2 skipped**（跳过项为平台专用断言；真实 Chrome 冒烟与 macOS `say` 合成通过），`npm run verify` 静态自检与测试全部通过；`SPAComputer.swift` 经 `swiftc` 编译成功，`check-permissions` 返回 `{ok:true, accessibility:false, screenRecording:false}`、`list-apps` 返回应用列表（测试机未授予辅助功能/屏幕录制权限，因此未实测真实鼠标键盘/AX 操控与截屏）；`tests/browser.test.js` 启动真实 Chrome 完成导航/快照/关闭；本地 `LocalOpenAIAdapter` 经 Muse 端点完成只读工具冒烟；`whisper-cli`/`piper`/`ffmpeg` 与模型本机未安装，语音引擎调用仅由注入 runner 与 `say` 实测验证，未做真实麦克风语音端到端验证。
 
 ### 10.3 已知限制
 
@@ -754,7 +758,7 @@ stateDiagram-v2
 - **平台验证不均**：Windows 11 已实测 CLI/服务端/真实 Electron；P1 移动端 H5 仅构建成功，iOS/HarmonyOS/Android 原生未真机构建，真实远程模型/真机网络未测；macOS arm64 已实测自动化测试、独立 App 打包与启动，Linux 只做代码路径级兼容（POSIX 权限/进程组测试在非 Windows 才运行），全局热键、托盘点击、失焦隐藏在真机桌面仍未自动化验证；真实远程 LLM API 未用密钥测试（OpenAI 兼容与 Anthropic 协议用本地 mock 验证）。
 - **外部工具与 MCP**：MCP 子进程继承整个环境变量，会读取其中凭据；MCP 输出只限制缓冲（4 MiB stdout 行），单次返回文本本身未设独立上限；工具与 MCP 结果进入模型上下文前只有输出截断（`tools.maxOutputChars`）。
 - **孤儿进程残余**：`shell_exec` 超时/取消会终止进程树，但若命令在后台启动分离进程并在 shell 返回后继续存活，当前未用 Windows Job Object 约束；这属于已记录残余风险。
-- **桌面 / 浏览器操控与语音边界**：`computer.*` 与 `browser.*` 默认关闭，需在 `config.json` 显式启用；桌面驱动目前仅实现 macOS Swift 辅助程序（依赖 Xcode Command Line Tools 的 `swiftc`），其他平台返回不支持；真实鼠标键盘、AX 操作与截屏依赖用户授予辅助功能与屏幕录制权限，测试机未授权故未实测；浏览器工具启动的本机 Chrome 与临时 profile 受工具审批控制，但页面内容/截图可能含敏感信息（`privacy` 风险仍需确认）；语音服务需要自行安装开源 `whisper.cpp`、`ffmpeg` 与 `piper` 及模型，默认配置下 `available:false`，本机未做真实语音端到端验证；浏览器与桌面工具在启用后进入模型工具列表，未经启用不会暴露。
+- **桌面 / 浏览器操控与语音边界**：`computer.*` 与 `browser.*` 默认关闭，需在 `config.json` 显式启用；桌面驱动目前仅实现 macOS Swift 辅助程序（依赖 Xcode Command Line Tools 的 `swiftc`），其他平台返回不支持；真实鼠标键盘、AX 操作与截屏依赖用户授予辅助功能与屏幕录制权限，测试机未授权故未实测；浏览器工具启动的本机 Chrome 与临时 profile 受工具审批控制，但页面内容/截图可能含敏感信息（`privacy` 风险仍需确认）；语音 ASR 需自行安装开源 `whisper.cpp`、`ffmpeg` 与模型，TTS 可用 `piper` 模型或 macOS 内置 `say`；默认配置下 `whisper-cli` 未安装故 `available:false`，本机未做真实麦克风语音端到端验证；浏览器与桌面工具在启用后进入模型工具列表，未经启用不会暴露；本地 OpenAI Worker 为文本工具循环（无流式增量、无审批透传），依赖本机 OpenAI 兼容模型端点。
 
 ---
 
@@ -849,6 +853,6 @@ stateDiagram-v2
 | 审批归属 | 「其他 run 不能批准」 | 只有请求体显式带 `runId` 时才校验归属；未认证的本机请求只要知道挂起 `approvalId` 即可批准。`approvalTimeoutMs` 是 `startServer` 选项（默认 180000），不在 `config.json` 中。 |
 | `/api/*` 细节 | REST 端点表 | `/api/state` 额外返回 `mcp:{servers,errors}`、`provider.error` 与会话级 MCP 错误（脱敏截断）；`/healthz` 返回 `app,version`；`/api/sessions` GET 固定 limit 100；`/api/memories` GET 支持 `kind` 与 `status`，新增 `POST /api/memories/:id/approve`（可带 `replaceIds`）与 `/reject`（`reason`）；`/api/audit` 支持 `sessionId`、limit 上限 500；`startServer` 还接受测试注入的 `memory`/`mcpManager`/`skills`。 |
 | 审计内容 | 「安全审计」 | `tool_call` 审计记录完整 `args`（不脱敏）；服务端另有 `chat`、`run_error` 两类审计；不记录审批决策事件；`src/core/agent.js` 的 `userId` 变量是遗留死代码（`void userId`）。 |
-| 测试与脚本 | — | `npm test` 运行全部 36 个测试文件（共 416 个用例；macOS 实测 414 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`tests/app_bundle.test.js` 覆盖独立 App 打包的依赖筛选、载荷复制与启动脚本；`tests/desktop.test.js`、`tests/browser.test.js`、`tests/voice.test.js`、`tests/voice_ui.test.js`、`tests/multimodal.test.js` 覆盖可选桌面/浏览器工具、语音服务与 REST/Web 接线；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
+| 测试与脚本 | — | `npm test` 运行全部 38 个测试文件（共 429 个用例；macOS 实测 427 通过、2 项平台专用用例跳过、0 失败；含 Linux/macOS 上 `NODE_TLS_REJECT_UNAUTHORIZED=0` 会让 `tests/p1_remote.test.js` 的 TLS 拒绝断言失效，属环境因素）；`tests/app_bundle.test.js` 覆盖独立 App 打包的依赖筛选、载荷复制与启动脚本；`tests/desktop.test.js`、`tests/browser.test.js`、`tests/voice.test.js`、`tests/voice_ui.test.js`、`tests/multimodal.test.js` 覆盖可选桌面/浏览器工具、语音服务与 REST/Web 接线；`scripts/verify.mjs` 先做静态自检（必需文件、脚本引用、CLI 入口/版本、语法、API 路由、相对链接、截图、泄漏扫描）再运行完整测试；`npm run test:ui` 运行真实 Electron 冒烟（需要本机 Electron 二进制与图形会话）。 |
 
 **P1 未验证边界**：iOS / HarmonyOS / Android 原生包未做真机构建与安装；H5 仅构建成功（`mobile/dist/build/h5`），未做真实浏览器交互验收；远程模型与真机网络（公网 wss、真实证书、跨网络中转）未测试；`mobile/` 的 uni-app 构建依赖 devDependencies 与 H5 构建产物，不代表移动端原生可用性。详见 [ROADMAP.md](ROADMAP.md)。

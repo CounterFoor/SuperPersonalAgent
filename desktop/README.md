@@ -29,9 +29,10 @@ open /Applications/SPA.app              # 或从访达 / 聚焦 / Dock 点击
 
 ## 桌面操控、浏览器与语音
 
-- 桌面操控默认关闭：在 `config.json` 设置 `"computer": {"enabled": true}` 后，桌面/Web 会话会注册 12 个 `desktop_*` 工具；macOS 首次使用按需用 `swiftc` 编译 `native/macos/SPAComputer.swift`（需 Xcode Command Line Tools），需在「系统设置 → 隐私与安全性」授予辅助功能（鼠标/键盘/AX）与屏幕录制（截屏）权限，可用 `desktop_check_permissions` 检查或请求。独立 App 已包含该 Swift 源文件。
-- 浏览器操控默认关闭：设置 `"browser": {"enabled": true}` 后注册 7 个 `browser_*` 工具，通过本机 Chrome/Chromium 的 CDP 在临时 profile 中操作（自动探测或 `browser.executablePath` / `SPA_CHROME_PATH`）。
-- 语音：Web/桌面输入框提供麦克风与朗读按钮；在 `config.json` 的 `voice.asr.model` / `voice.tts.model` 配置模型，并确保 `ffmpeg`、`whisper-cli`、`piper` 可达。桌面壳仅对本机回环页面授予麦克风权限；未配置模型/二进制时状态接口会返回不可用及原因。
+- 桌面操控默认关闭：在 `config.json` 设置 `"computer": {"enabled": true}` 后，桌面/Web 会话会注册 13 个 `desktop_*` 工具（含 `desktop_active_app`，并支持 `computer.allowedApps` / `blockedApps` 应用策略）；macOS 首次使用按需用 `swiftc` 编译 `native/macos/SPAComputer.swift`（需 Xcode Command Line Tools），需在「系统设置 → 隐私与安全性」授予辅助功能（鼠标/键盘/AX）与屏幕录制（截屏）权限，可用 `desktop_check_permissions` 检查或请求。独立 App 已包含该 Swift 源文件。
+- 浏览器操控默认关闭：设置 `"browser": {"enabled": true}` 后注册 12 个 `browser_*` 工具（导航、快照、点击、输入、按键、等待、滚动、悬停、下拉选择、前进/后退、截图、关闭），通过本机 Chrome/Chromium 的 CDP 在临时 profile 中操作（自动探测或 `browser.executablePath` / `SPA_CHROME_PATH`）。
+- 语音：Web/桌面输入框提供麦克风、朗读按钮与流式分块朗读（可打断）；在 `config.json` 的 `voice.asr.model` / `voice.tts.model` 配置模型，并确保 `ffmpeg`、`whisper-cli`、`piper` 可达；也支持 `"voice": {"tts": {"engine": "say"}}` 使用 macOS 内置 `say`。桌面壳仅对本机回环页面授予麦克风权限；未配置模型/二进制时状态接口会返回不可用及原因。
+- 本地小模型 Worker 默认关闭：`config.json` 开启 `agents.local.enabled` 并配置 `baseUrl`/`model` 后，`delegated_run` 可用 `agent:"local"` 委派；`budget` 与 `pricing` 控制 token 上限与费用估算。
 
 ## 交互
 
