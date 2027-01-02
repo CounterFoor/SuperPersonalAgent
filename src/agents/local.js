@@ -6,6 +6,17 @@
  * set (read_file, list_files, and optionally write_file / run_command), a hard
  * step limit, a token budget and a wall-clock timeout. File and command tools
  * are confined to the delegated `cwd`.
+ *
+ * Transport hardening (all quality-neutral):
+ * - streaming SSE responses with resettable idle timeout (falls back to JSON),
+ * - retries with backoff on 429/5xx/network errors,
+ * - per-endpoint concurrency semaphore (default 3, matching Muse's effective
+ *   admission capacity so bursts queue instead of failing with 429),
+ * - read-only tool calls in one step run concurrently; results are always
+ *   appended in the original tool-call order,
+ * - identical read_file/list_files calls are cached for the run and the cache
+ *   is invalidated by any write_file/run_command,
+ * - request/response timing header and per-step latency/token metrics.
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -19,14 +30,20 @@ export const LOCAL_AGENT_DEFAULTS = Object.freeze({
   model: 'glimmer_1_5',
   apiKey: '',
   maxSteps: 8,
-  tokenBudget: 16384,
-  maxOutputTokens: 2048,
+  tokenBudget: 65536,
+  maxOutputTokens: 16384,
   temperature: 0.2,
-  timeoutMs: 300000,
+  timeoutMs: 600000,
   commandTimeoutMs: 120000,
   maxOutputChars: 12000,
   maxToolOutputChars: 16000,
   permissions: 'write',
+  stream: true,
+  maxConcurrent: 3,
+  maxRetries: 2,
+  retryBaseDelayMs: 500,
+  idleTimeoutMs: 60000,
+  reasoningEffort: '',
 });
 
 const TOOL_SCHEMAS = Object.freeze({
@@ -91,6 +108,13 @@ const TOOL_SCHEMAS = Object.freeze({
   },
 });
 
+const READ_ONLY_TOOLS = new Set(['read_file', 'list_files']);
+const RETRYABLE_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const REASONING_EFFORTS = new Set(['low', 'medium', 'high', 'xhigh']);
+
+// Per-endpoint concurrency gates shared by every adapter instance in-process.
+const endpointSemaphores = new Map();
+
 function clampInt(value, fallback, min, max) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -99,6 +123,11 @@ function clampInt(value, fallback, min, max) {
 
 function normalizeBaseUrl(raw) {
   return String(raw || LOCAL_AGENT_DEFAULTS.baseUrl).trim().replace(/\/+$/, '');
+}
+
+function normalizeReasoningEffort(raw) {
+  const s = String(raw ?? '').trim().toLowerCase();
+  return REASONING_EFFORTS.has(s) ? s : '';
 }
 
 function isInside(root, candidate) {
@@ -110,6 +139,124 @@ function makeAbortError() {
   err.name = 'AbortError';
   err.code = 'ABORTED';
   return err;
+}
+
+function makeHttpError(status, bodyText, retryAfterMs) {
+  const err = new Error(`HTTP ${status}: ${String(bodyText || '').slice(0, 300)}`);
+  err.status = status;
+  err.bodySnippet = String(bodyText || '').slice(0, 500);
+  if (Number.isFinite(retryAfterMs)) err.retryAfterMs = retryAfterMs;
+  return err;
+}
+
+function makeBadResponseError(message) {
+  const err = new Error(message);
+  err.code = 'bad_response';
+  err.retryable = false;
+  return err;
+}
+
+function isRetryableError(err) {
+  if (!err) return false;
+  if (err.retryable === false || err.code === 'bad_response') return false;
+  if (typeof err.status === 'number' && err.status > 0) return RETRYABLE_STATUS.has(err.status);
+  return true;
+}
+
+function getEndpointSemaphore(key, limit) {
+  let sem = endpointSemaphores.get(key);
+  if (!sem) {
+    sem = { limit, active: 0, queue: [] };
+    endpointSemaphores.set(key, sem);
+  }
+  return sem;
+}
+
+function pumpSemaphore(sem) {
+  while (sem.active < sem.limit && sem.queue.length > 0) {
+    const waiter = sem.queue.shift();
+    if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener('abort', waiter.onAbort);
+    sem.active += 1;
+    let released = false;
+    waiter.resolve(() => {
+      if (released) return;
+      released = true;
+      sem.active = Math.max(0, sem.active - 1);
+      pumpSemaphore(sem);
+    });
+  }
+}
+
+function acquireSemaphore(sem, signal) {
+  if (signal?.aborted) return Promise.reject(makeAbortError());
+  if (sem.active < sem.limit) {
+    sem.active += 1;
+    let released = false;
+    return Promise.resolve(() => {
+      if (released) return;
+      released = true;
+      sem.active = Math.max(0, sem.active - 1);
+      pumpSemaphore(sem);
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject, signal: signal || null, onAbort: null };
+    if (signal) {
+      waiter.onAbort = () => {
+        const idx = sem.queue.indexOf(waiter);
+        if (idx >= 0) sem.queue.splice(idx, 1);
+        reject(makeAbortError());
+      };
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+    }
+    sem.queue.push(waiter);
+  });
+}
+
+function sleepAbortable(ms, signal) {
+  if (!(Number(ms) > 0)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener?.('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(makeAbortError());
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    }, ms);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function parseTimingsHeader(headers) {
+  try {
+    if (!headers || typeof headers.get !== 'function') return null;
+    const raw = headers.get('x-muse-inference-timings') || headers.get('x-glimmer-timings');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const out = {};
+    for (const key of ['ttft_ms', 'prefill_tok_s', 'decode_tok_s']) {
+      const n = Number(parsed[key]);
+      if (Number.isFinite(n)) out[key] = n;
+    }
+    return Object.keys(out).length ? out : null;
+  } catch {
+    return null;
+  }
 }
 
 function localSystemPrompt({ cwd, permissions }) {
@@ -155,6 +302,7 @@ async function runShell(command, { cwd, timeoutMs, signal, maxBytes }) {
       try { child.kill('SIGKILL'); } catch { /* ignore */ }
     };
     const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; kill(); }, timeoutMs) : null;
+    timer?.unref?.();
     const onAbort = () => kill();
     signal?.addEventListener?.('abort', onAbort, { once: true });
     const finish = (exitCode, extra = '') => {
@@ -167,6 +315,122 @@ async function runShell(command, { cwd, timeoutMs, signal, maxBytes }) {
     child.on('error', (err) => finish(-1, '\n' + (err?.message || String(err))));
     child.on('close', (code) => finish(typeof code === 'number' ? code : -1));
   });
+}
+
+/**
+ * Parse an OpenAI-compatible SSE stream into a single assistant message.
+ * Handles content/reasoning content deltas and streamed tool-call fragments.
+ */
+async function consumeSSE(body, { idleTimeoutMs, onIdleTimeout, onChunk } = {}) {
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+  let finishReason = null;
+  let usage = null;
+  const toolCalls = new Map();
+
+  let idleTimer = null;
+  const clearIdle = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+  const resetIdle = () => {
+    clearIdle();
+    if (!(Number(idleTimeoutMs) > 0)) return;
+    idleTimer = setTimeout(() => {
+      try { onIdleTimeout?.(); } catch { /* ignore */ }
+    }, idleTimeoutMs);
+    idleTimer.unref?.();
+  };
+
+  const applyPayload = (payload) => {
+    if (!payload || payload === '[DONE]') return;
+    let data;
+    try {
+      data = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    if (data.error) {
+      throw makeBadResponseError('Muse error: ' + (data.error.message || JSON.stringify(data.error)));
+    }
+    if (data.usage) usage = data.usage;
+    const choice = Array.isArray(data.choices) ? data.choices[0] : null;
+    if (!choice) return;
+    if (choice.finish_reason) finishReason = choice.finish_reason;
+    const delta = choice.delta && typeof choice.delta === 'object' ? choice.delta : {};
+    if (typeof delta.content === 'string') content += delta.content;
+    if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content;
+    if (Array.isArray(delta.tool_calls)) {
+      for (const part of delta.tool_calls) {
+        const index = Number.isInteger(part?.index) ? part.index : 0;
+        let cur = toolCalls.get(index);
+        if (!cur) {
+          cur = {
+            id: typeof part?.id === 'string' && part.id ? part.id : `call_${index}`,
+            type: part?.type || 'function',
+            function: { name: '', arguments: '' },
+          };
+          toolCalls.set(index, cur);
+        }
+        if (typeof part?.id === 'string' && part.id) cur.id = part.id;
+        if (typeof part?.type === 'string' && part.type) cur.type = part.type;
+        if (part?.function && typeof part.function === 'object') {
+          if (typeof part.function.name === 'string' && part.function.name) {
+            cur.function.name = cur.function.name ? cur.function.name : part.function.name;
+          }
+          if (typeof part.function.arguments === 'string') cur.function.arguments += part.function.arguments;
+        }
+      }
+    }
+  };
+
+  const drainBuffer = () => {
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      if (!line.startsWith('data:')) continue;
+      applyPayload(line.slice(5).trim());
+    }
+  };
+
+  const decoder = new TextDecoder();
+  resetIdle();
+  try {
+    for await (const chunk of body) {
+      resetIdle();
+      try { onChunk?.(); } catch { /* ignore */ }
+      buffer += decoder.decode(chunk, { stream: true });
+      drainBuffer();
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const rest = buffer.split('\n');
+      for (const raw of rest) {
+        const line = raw.replace(/\r$/, '');
+        if (!line.startsWith('data:')) continue;
+        applyPayload(line.slice(5).trim());
+      }
+    }
+  } finally {
+    clearIdle();
+  }
+
+  const message = { role: 'assistant', content };
+  if (reasoning) message.reasoning_content = reasoning;
+  if (toolCalls.size > 0) {
+    message.tool_calls = [...toolCalls.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, value]) => value);
+  }
+  return {
+    message,
+    finishReason: finishReason || (toolCalls.size > 0 ? 'tool_calls' : 'stop'),
+    usage,
+  };
 }
 
 export class LocalOpenAIAdapter {
@@ -196,6 +460,9 @@ export class LocalOpenAIAdapter {
       permissions: this.config.permissions === 'read' ? 'read' : 'write',
       maxSteps: clampInt(this.config.maxSteps, LOCAL_AGENT_DEFAULTS.maxSteps, 1, 50),
       tokenBudget: clampInt(this.config.tokenBudget, LOCAL_AGENT_DEFAULTS.tokenBudget, 0, 100000000),
+      maxOutputTokens: clampInt(this.config.maxOutputTokens, LOCAL_AGENT_DEFAULTS.maxOutputTokens, 64, 32768),
+      maxConcurrent: clampInt(this.config.maxConcurrent, LOCAL_AGENT_DEFAULTS.maxConcurrent, 1, 32),
+      stream: this.config.stream !== false,
       ...(!this.enabled ? { reason: '本地 Worker 未启用（config.agents.local.enabled=false）' } : {}),
     };
   }
@@ -271,6 +538,80 @@ export class LocalOpenAIAdapter {
     return { error: `未知工具：${name}` };
   }
 
+  /**
+   * Executes exactly one tool call, with read caching for read-only tools.
+   * Non-read tools clear the read cache before and after they run.
+   */
+  async _executeToolCall(parsed, step, ctx) {
+    const { name, args, callId } = parsed;
+    const isReadOnly = READ_ONLY_TOOLS.has(name);
+    const cacheKey = isReadOnly
+      ? `${name}:${name === 'read_file'
+        ? `${String(args.path ?? '')}:${args.start_line ?? ''}:${args.end_line ?? ''}`
+        : String(args.path ?? '.')}`
+      : null;
+    if (cacheKey && ctx.readCache.has(cacheKey)) {
+      return { result: ctx.readCache.get(cacheKey), cached: true };
+    }
+    if (!isReadOnly) ctx.readCache.clear();
+    let result;
+    try {
+      result = await this._executeTool(name, args, ctx);
+    } catch (err) {
+      result = { error: redactAgentText(err?.message || String(err)) };
+    }
+    if (!isReadOnly) ctx.readCache.clear();
+    if (cacheKey && result && !result.error) ctx.readCache.set(cacheKey, result);
+    return { result, cached: false };
+  }
+
+  async _requestCompletion({ baseUrl, apiKey, body, signal, idleTimeoutMs, onIdleTimeout }) {
+    const headers = { 'Content-Type': 'application/json' };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    headers['x-muse-inference-timings'] = '1';
+    const response = await this.fetchImpl(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      let retryAfterMs;
+      const raRaw = response.headers?.get?.('retry-after');
+      if (raRaw !== null && raRaw !== undefined) {
+        const ra = Number(raRaw);
+        if (Number.isFinite(ra) && ra >= 0) retryAfterMs = Math.min(10000, Math.round(ra * 1000));
+      }
+      throw makeHttpError(response.status, text, retryAfterMs);
+    }
+    const timings = parseTimingsHeader(response.headers);
+    const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+    const streamRequested = body.stream === true;
+    if (streamRequested && response.body && contentType.includes('text/event-stream')) {
+      const streamed = await consumeSSE(response.body, { idleTimeoutMs, onIdleTimeout });
+      return { ...streamed, timings };
+    }
+    // Non-streaming response (or a server that ignored stream:true).
+    let data;
+    try {
+      data = await response.json();
+    } catch (err) {
+      throw makeBadResponseError('local worker returned invalid JSON: ' + redactAgentText(err?.message || String(err)));
+    }
+    if (data?.error) {
+      throw makeBadResponseError('local worker error: ' + (data.error.message || JSON.stringify(data.error)));
+    }
+    const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
+    if (!choice) throw makeBadResponseError('local worker returned no choices');
+    return {
+      message: choice.message && typeof choice.message === 'object' ? choice.message : {},
+      finishReason: choice.finish_reason || (Array.isArray(choice.message?.tool_calls) && choice.message.tool_calls.length ? 'tool_calls' : 'stop'),
+      usage: data.usage || null,
+      timings,
+    };
+  }
+
   async run({ input, cwd = undefined, sessionId = null, signal = undefined, onEvent = () => {}, maxSteps: maxStepsOverride = undefined } = {}) {
     const text = typeof input === 'string' ? input : String(input ?? '');
     if (!text.trim()) throw new Error('local worker requires non-empty input');
@@ -279,6 +620,7 @@ export class LocalOpenAIAdapter {
     const root = path.resolve(cwd || process.cwd());
     const rootReal = await fsp.realpath(root).catch(() => null);
     if (!rootReal) throw new Error(`工作目录不存在：${root}`);
+    const startedAt = Date.now();
     const permissions = this.config.permissions === 'read' ? 'read' : 'write';
     const configuredMaxSteps = clampInt(this.config.maxSteps, LOCAL_AGENT_DEFAULTS.maxSteps, 1, 50);
     const maxSteps = clampInt(maxStepsOverride, configuredMaxSteps, 1, 50);
@@ -286,11 +628,19 @@ export class LocalOpenAIAdapter {
     const timeoutMs = clampInt(this.config.timeoutMs, LOCAL_AGENT_DEFAULTS.timeoutMs, 1000, 3600000);
     const maxOutputChars = clampInt(this.config.maxOutputChars, LOCAL_AGENT_DEFAULTS.maxOutputChars, 500, 100000);
     const maxOutputTokens = clampInt(this.config.maxOutputTokens, LOCAL_AGENT_DEFAULTS.maxOutputTokens, 64, 32768);
+    const maxToolOutputChars = clampInt(this.config.maxToolOutputChars, LOCAL_AGENT_DEFAULTS.maxToolOutputChars, 500, 100000);
+    const maxConcurrent = clampInt(this.config.maxConcurrent, LOCAL_AGENT_DEFAULTS.maxConcurrent, 1, 32);
+    const maxRetries = clampInt(this.config.maxRetries, LOCAL_AGENT_DEFAULTS.maxRetries, 0, 5);
+    const retryBaseDelayMs = clampInt(this.config.retryBaseDelayMs, LOCAL_AGENT_DEFAULTS.retryBaseDelayMs, 0, 30000);
+    const idleTimeoutMs = clampInt(this.config.idleTimeoutMs, LOCAL_AGENT_DEFAULTS.idleTimeoutMs, 1000, 600000);
+    const stream = this.config.stream !== false;
+    const reasoningEffort = normalizeReasoningEffort(this.config.reasoningEffort);
     const temperature = Number.isFinite(Number(this.config.temperature))
       ? Math.min(2, Math.max(0, Number(this.config.temperature)))
       : LOCAL_AGENT_DEFAULTS.temperature;
     const model = String(this.config.model || LOCAL_AGENT_DEFAULTS.model).trim();
     const baseUrl = normalizeBaseUrl(this.config.baseUrl);
+    const apiKey = this.config.apiKey ? String(this.config.apiKey) : '';
     const controller = new AbortController();
     let abortKind = null;
     const onAbort = () => { abortKind = 'aborted'; controller.abort(); };
@@ -308,7 +658,8 @@ export class LocalOpenAIAdapter {
       { role: 'system', content: localSystemPrompt({ cwd: rootReal, permissions }) },
       { role: 'user', content: text },
     ];
-    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+    const usage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, reasoningTokens: 0, cachedTokens: 0 };
+    const readCache = new Map();
     let steps = 0;
     let lastAssistant = '';
     const emit = (event) => {
@@ -327,118 +678,240 @@ export class LocalOpenAIAdapter {
       usage: { ...usage },
       verified: false,
       status,
-      costUsd: 0,
+      costUsd: null,
+      durationMs: Date.now() - startedAt,
       ...extra,
     });
 
+    const timeoutOutcome = () => {
+      if (abortKind === 'timeout') {
+        return finish('failed', { reason: 'timeout', error: `local worker timed out after ${timeoutMs}ms` });
+      }
+      if (abortKind === 'idle_timeout') {
+        return finish('failed', { reason: 'timeout', error: `local worker stream idle timeout after ${idleTimeoutMs}ms` });
+      }
+      return null;
+    };
+
+    let releaseSlot = null;
     try {
-      for (let step = 1; step <= maxSteps; step++) {
+      const sem = getEndpointSemaphore(baseUrl, maxConcurrent);
+      try {
+        releaseSlot = await acquireSemaphore(sem, controller.signal);
+      } catch (err) {
+        if (signal?.aborted || abortKind === 'aborted') throw makeAbortError();
+        const outcome = timeoutOutcome();
+        if (outcome) return outcome;
+        throw err;
+      }
+
+      for (let step = 1; step <= maxSteps; step += 1) {
         if (controller.signal.aborted) {
-          if (abortKind === 'timeout') return finish('failed', { reason: 'timeout', error: `local worker timed out after ${timeoutMs}ms` });
+          const outcome = timeoutOutcome();
+          if (outcome) return outcome;
           throw makeAbortError();
         }
         if (tokenBudget > 0 && usage.totalTokens >= tokenBudget) {
           return finish('failed', { reason: 'budget_exceeded', error: `token budget exceeded (${usage.totalTokens}/${tokenBudget})` });
         }
         steps = step;
-        const remaining = tokenBudget > 0 ? Math.max(1, tokenBudget - usage.totalTokens) : maxOutputTokens;
+        const stepStart = Date.now();
         const body = {
           model,
           messages,
           tools,
           tool_choice: 'auto',
           temperature,
-          max_tokens: Math.min(maxOutputTokens, remaining),
-          stream: false,
+          max_tokens: maxOutputTokens,
+          stream,
+          ...(stream ? { stream_options: { include_usage: true } } : {}),
+          ...(reasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
         };
-        let response;
-        try {
-          response = await this.fetchImpl(`${baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              ...(this.config.apiKey ? { Authorization: `Bearer ${this.config.apiKey}` } : {}),
-            },
-            body: JSON.stringify(body),
-            signal: controller.signal,
-          });
-        } catch (err) {
-          if (abortKind === 'timeout') return finish('failed', { reason: 'timeout', error: `local worker timed out after ${timeoutMs}ms` });
-          if (abortKind === 'aborted' || signal?.aborted) throw makeAbortError();
+
+        let completion = null;
+        let lastErr = null;
+        let attempts = 0;
+        const maxAttempts = 1 + maxRetries;
+        for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+          attempts = attempt;
+          if (controller.signal.aborted) break;
+          try {
+            completion = await this._requestCompletion({
+              baseUrl,
+              apiKey,
+              body,
+              signal: controller.signal,
+              idleTimeoutMs,
+              onIdleTimeout: () => { abortKind = 'idle_timeout'; controller.abort(); },
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (controller.signal.aborted) break;
+            if (!isRetryableError(err) || attempt >= maxAttempts) break;
+            const delayMs = Number.isFinite(err?.retryAfterMs)
+              ? err.retryAfterMs
+              : Math.min(5000, retryBaseDelayMs * (2 ** (attempt - 1)));
+            emit({
+              type: 'local_retry',
+              step,
+              attempt,
+              status: typeof err?.status === 'number' ? err.status : null,
+              error: redactAgentText(err?.message || String(err)),
+              delayMs,
+            });
+            try {
+              await sleepAbortable(delayMs, controller.signal);
+            } catch {
+              break;
+            }
+          }
+        }
+
+        if (controller.signal.aborted) {
+          const outcome = timeoutOutcome();
+          if (outcome) return outcome;
+          if (signal?.aborted || abortKind === 'aborted') throw makeAbortError();
+        }
+        if (!completion) {
+          if (signal?.aborted || abortKind === 'aborted') throw makeAbortError();
+          const outcome = timeoutOutcome();
+          if (outcome) return outcome;
+          const err = lastErr || new Error('local worker request failed');
+          if (err?.code === 'bad_response') {
+            return finish('failed', { reason: 'bad_response', error: redactAgentText(err.message) });
+          }
+          if (typeof err?.status === 'number' && err.status > 0) {
+            return finish('failed', {
+              reason: 'http_error',
+              error: `local worker HTTP ${err.status}: ${redactAgentText(err.bodySnippet ?? '')}`,
+            });
+          }
           return finish('failed', { reason: 'request_failed', error: redactAgentText(err?.message || String(err)) });
         }
-        if (!response.ok) {
-          const detail = redactAgentText((await response.text().catch(() => '')).slice(0, 500));
-          return finish('failed', { reason: 'http_error', error: `local worker HTTP ${response.status}: ${detail}` });
-        }
-        let data;
-        try {
-          data = await response.json();
-        } catch (err) {
-          return finish('failed', { reason: 'bad_response', error: `local worker returned invalid JSON: ${redactAgentText(err?.message || String(err))}` });
-        }
-        const u = data?.usage || {};
+
+        const message = completion.message && typeof completion.message === 'object' ? completion.message : {};
+        const content = typeof message.content === 'string' ? message.content : '';
+        const reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : '';
+        const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+        const finishReason = completion.finishReason || (toolCalls.length ? 'tool_calls' : 'stop');
+
+        const u = completion.usage && typeof completion.usage === 'object' ? completion.usage : {};
         const inTok = clampInt(u.prompt_tokens ?? u.input_tokens ?? u.inputTokens, 0, 0, 1e9);
         const outTok = clampInt(u.completion_tokens ?? u.output_tokens ?? u.outputTokens, 0, 0, 1e9);
+        const reasoningTok = clampInt(
+          u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens ?? u.output_tokens_details?.reasoning_tokens,
+          0, 0, 1e9,
+        );
+        const cachedTok = clampInt(
+          u.prompt_tokens_details?.cached_tokens ?? u.cached_tokens ?? u.prompt_cache_hit_tokens,
+          0, 0, 1e9,
+        );
         usage.inputTokens += inTok;
         usage.outputTokens += outTok;
+        usage.reasoningTokens += reasoningTok;
+        usage.cachedTokens += cachedTok;
         usage.totalTokens = usage.inputTokens + usage.outputTokens;
-        const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
-        const message = choice?.message && typeof choice.message === 'object' ? choice.message : {};
-        const content = typeof message.content === 'string' ? message.content : '';
-        const toolCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
         if (content.trim()) lastAssistant = content;
+
         emit({
           type: 'local_step',
           step,
           tools: toolCalls.map((call) => call?.function?.name || 'unknown'),
           usage: { ...usage },
+          durationMs: Date.now() - stepStart,
+          attempts,
+          finishReason,
+          timings: completion.timings || null,
+          stepUsage: {
+            inputTokens: inTok,
+            outputTokens: outTok,
+            reasoningTokens: reasoningTok,
+            cachedTokens: cachedTok,
+          },
+          ...(reasoning ? { reasoningChars: reasoning.length } : {}),
         });
-        if (tokenBudget > 0 && usage.totalTokens > tokenBudget) {
-          return finish('failed', { reason: 'budget_exceeded', error: `token budget exceeded (${usage.totalTokens}/${tokenBudget})` });
-        }
+
         if (toolCalls.length === 0) {
-          let summary = lastAssistant.trim() || '(local worker returned no text)';
-          let truncated = false;
+          const hitLength = finishReason === 'length';
+          let summary = lastAssistant.trim();
+          if (!summary) {
+            summary = hitLength ? '(输出因 max_tokens 截断，未返回正文)' : '(local worker returned no text)';
+          }
+          let truncated = hitLength;
           if (summary.length > maxOutputChars) {
             summary = summary.slice(0, maxOutputChars) + '\n…[truncated]';
             truncated = true;
           }
-          return finish('completed', { summary, truncated, reason: choice?.finish_reason || 'stop' });
+          return finish(hitLength ? 'truncated' : 'completed', {
+            summary,
+            truncated,
+            reason: finishReason,
+            finishReason,
+          });
         }
-        const assistantMessage = { role: 'assistant', content: content || null, tool_calls: toolCalls };
-        messages.push(assistantMessage);
-        for (const call of toolCalls) {
+
+        // Budget is a loop guard: once the budget is exhausted we stop before
+        // issuing more tool steps, but a completed final answer is never failed.
+        if (tokenBudget > 0 && usage.totalTokens > tokenBudget) {
+          return finish('failed', { reason: 'budget_exceeded', error: `token budget exceeded (${usage.totalTokens}/${tokenBudget})` });
+        }
+
+        messages.push({ role: 'assistant', content: content || null, tool_calls: toolCalls });
+
+        const parsedCalls = toolCalls.map((call, index) => {
           const name = String(call?.function?.name || '');
-          const callId = String(call?.id || `call_${step}_${messages.length}`);
-          let rawArgs = call?.function?.arguments;
+          const callId = String(call?.id || `call_${step}_${index}`);
           let args = {};
+          let parseError = false;
           try {
-            args = typeof rawArgs === 'string' && rawArgs.trim() ? JSON.parse(rawArgs) : (rawArgs && typeof rawArgs === 'object' ? rawArgs : {});
+            const rawArgs = call?.function?.arguments;
+            args = typeof rawArgs === 'string' && rawArgs.trim()
+              ? JSON.parse(rawArgs)
+              : (rawArgs && typeof rawArgs === 'object' ? rawArgs : {});
+            if (!args || typeof args !== 'object') args = {};
           } catch {
-            messages.push({ role: 'tool', tool_call_id: callId, content: JSON.stringify({ error: 'tool arguments was not valid JSON' }) });
-            continue;
+            parseError = true;
           }
-          let result;
-          try {
-            result = await this._executeTool(name, args && typeof args === 'object' ? args : {}, { rootReal, permissions, signal: controller.signal });
-          } catch (err) {
-            result = { error: redactAgentText(err?.message || String(err)) };
-          }
+          return { name, callId, args, parseError };
+        });
+
+        const ctx = { rootReal, permissions, signal: controller.signal, readCache };
+        const runOne = async (p) => {
+          if (p.parseError) return { result: { error: 'tool arguments was not valid JSON' }, cached: false };
+          return this._executeToolCall(p, step, ctx);
+        };
+        let outcomes;
+        if (parsedCalls.length > 1 && parsedCalls.every((p) => READ_ONLY_TOOLS.has(p.name))) {
+          outcomes = await Promise.all(parsedCalls.map((p) => runOne(p)));
+        } else {
+          outcomes = [];
+          for (const p of parsedCalls) outcomes.push(await runOne(p));
+        }
+
+        for (let i = 0; i < parsedCalls.length; i += 1) {
+          const p = parsedCalls[i];
+          const { result, cached } = outcomes[i];
           const encoded = JSON.stringify(result ?? null);
-          const limit = clampInt(this.config.maxToolOutputChars, 16000, 500, 100000);
-          messages.push({ role: 'tool', tool_call_id: callId, content: encoded.length > limit ? encoded.slice(0, limit) + '…[truncated]' : encoded });
+          messages.push({
+            role: 'tool',
+            tool_call_id: p.callId,
+            content: encoded.length > maxToolOutputChars ? encoded.slice(0, maxToolOutputChars) + '…[truncated]' : encoded,
+          });
           emit({
             type: 'agent_tool_result',
-            callId,
-            tool: name,
+            callId: p.callId,
+            tool: p.name,
             status: result && result.error ? 'error' : 'ok',
+            ...(cached ? { cached: true } : {}),
             ...(result && result.error ? { error: redactAgentText(result.error) } : {}),
           });
         }
       }
       return finish('failed', { reason: 'max_steps', error: `已达到最大步数（${maxSteps}），本地 Worker 已停止` });
     } finally {
+      if (releaseSlot) releaseSlot();
       clearTimeout(timer);
       if (signal) signal.removeEventListener('abort', onAbort);
       emit({ type: 'agent_status', phase: 'worker_end', adapter: 'local', model });

@@ -465,7 +465,7 @@ SPA 通过零依赖 stdio MCP 客户端（JSON-RPC 2.0、换行分隔 JSON、协
 ## 测试与验证
 
 ```bash
-npm test                        # node --test --test-concurrency=4；共 38 个测试文件 429 项（macOS 实测 427 通过、2 项平台专用用例跳过、0 失败）
+npm test                        # node --test --test-concurrency=4；共 38 个测试文件 435 项（macOS 实测 432 通过、2 项平台专用用例跳过、0 失败）
 npm run verify                  # 完整测试 + 静态自检（必需文件、脚本引用、CLI 入口、语法、API 路由、相对链接、截图、泄漏扫描）
 npm run test:ui                 # 真实 Electron 端到端冒烟（脚本化 mock 模型；Windows 本机已实测通过，Linux 无显示环境会明确跳过并退出码 2）
 npm run demo                    # 离线 mock 模型单次演示（time_now 工具调用）
@@ -477,7 +477,7 @@ node --check src/web/app.js && node --check desktop/main.cjs && node --check des
 
 ## 平台状态（诚实声明）
 
-- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1/P2、远程/移动端与多 Agent 适配器的自动化测试已加入：当前共 38 个测试文件 429 项（macOS 实测 427 通过、2 项平台专用用例跳过、0 失败；Windows 未在本次变更后重跑）；H5 构建成功，原生三端与真实公网远程未验证（见上）。P2 的 Web「智能功能」面板由静态测试与纯函数测试覆盖，未做真实浏览器点击端到端验证。
+- **Windows 11 + Node 24.15 / Node 26.13**：核心库、HTTP/SSE 服务、CLI、原 139 项自动化测试（137 通过、2 项 POSIX 专用权限断言跳过）、CLI demo、真实 Electron 端到端冒烟均已在本机运行通过；`spa init`、`spa doctor`、`spa tools`、桌面启动路径已实测。首次发布前做了独立安全审计与修复复核，见 [docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)。P1/P2、远程/移动端与多 Agent 适配器的自动化测试已加入：当前共 38 个测试文件 435 项（macOS 实测 432 通过、2 项平台专用用例跳过、0 失败；Windows 未在本次变更后重跑）；H5 构建成功，原生三端与真实公网远程未验证（见上）。P2 的 Web「智能功能」面板由静态测试与纯函数测试覆盖，未做真实浏览器点击端到端验证。
 - **Electron 桌面外壳**：`desktop/main.cjs`、`desktop/preload.cjs` 已通过真实 Electron 运行验证——`npm run test:ui` 驱动真实界面完成「提问 → `fs_write` 待审批 → 界面点击批准 → 工具执行 → 最终回复」并检查无 console/page 错误，截图见上。全局热键、托盘与失焦隐藏逻辑在 Electron 中初始化；不同桌面环境的快捷键冲突与被系统拦截属常见差异，失败时会给出提示并保留托盘/Web 入口。macOS arm64 上已实测 `npm run build:app` 打包、`SPA_SMOKE` 冒烟及 `open dist/SPA.app` / 安装到 `/Applications/SPA.app` 后独立启动并监听本地端口；独立 App 载荷包含 `native/macos/SPAComputer.swift`，Info.plist 声明麦克风用途，渲染进程仅对本机来源授权 `media`。
 - **macOS**：托盘、Dock 隐藏、剪贴板（`pbpaste`/`pbcopy`）、`/bin/sh -lc`、POSIX 文件权限与进程组终止等代码路径已实现并配有测试/断言；本次已在 macOS arm64 上验证自动化测试、独立 App 打包与启动，全局热键/托盘点击/失焦隐藏的按键级交互仍**未做自动化验证**；首次注册全局快捷键可能需要辅助功能/输入监控权限，失败时会降级为托盘操作。
 - **Linux**：按 POSIX 路径兼容实现；CI 配置覆盖，未做真机 GUI 验证，`test:ui` 在无显示环境会明确跳过。
